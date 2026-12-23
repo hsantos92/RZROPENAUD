@@ -20,11 +20,12 @@ dependencies = [
 [project.scripts]
 rzropenaud-io = "rzropenaud_io.cli:main"
 rzropenaud-gui = "rzropenaud_io.gui:main"
+rzropenaud-dsp = "rzropenaud_io.dsp_daemon:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["rzropenaud_io*"]
 
 [tool.setuptools.package-data]
-rzropenaud_io = ["assets/icons/*.svg"]
+rzropenaud_io = ["assets/*.svg", "assets/icons/*.svg"]
 

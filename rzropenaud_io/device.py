@@ -15,7 +15,7 @@ import hid
 
 from rzropenaud_io.alsa_mixer import AlsaMixerControl
 from rzropenaud_io.config import get_custom_serial
-from rzropenaud_io.easyeffects import EasyEffectsBridge
+from rzropenaud_io.dsp_engine import StandaloneDspEngine
 from rzropenaud_io.constants import (
     BLACKSHARK_V2_PID,
     CMD_ID_GET_FIRMWARE_VERSION,
@@ -150,7 +150,9 @@ class BlackSharkV2:
         self._dev: Optional[hid.device] = None
         self._dev_info: Optional[Dict[str, Any]] = None
         self.alsa = AlsaMixerControl("hw:Card")
-        self.easyeffects = EasyEffectsBridge()
+        self.dsp = StandaloneDspEngine()
+        # Backwards-compatible attribute alias
+        self.easyeffects = self.dsp
 
     def __enter__(self) -> BlackSharkV2:
         self.open()
@@ -402,8 +404,8 @@ class BlackSharkV2:
 
         preset_idx = list(EQ_PRESETS.keys()).index(preset_name) if preset_name in EQ_PRESETS else 0xFF
 
-        # 1. Update EasyEffects PipeWire playback equalizer
-        self.easyeffects.apply_state(bands=bands)
+        # 1. Update Standalone PipeWire playback equalizer
+        self.dsp.apply_state(bands=bands, bypass=False)
 
         # 2. Send standard 90-byte Razer report (Microphone EQ)
         std_pkt = make_equalizer_report(preset_idx, bands)
@@ -433,32 +435,37 @@ class BlackSharkV2:
 
     def set_bass_boost(self, level: int) -> bool:
         """Set bass boost level (0-100%)."""
-        self.easyeffects.apply_state(bass_boost=level)
+        self.dsp.apply_state(bass_boost=level)
         pkt = make_bass_boost_report(level)
         resp = self.send_and_receive(pkt)
         return resp.is_successful()
 
     def set_voice_clarity(self, level: int) -> bool:
         """Set voice clarity / ambient noise reduction (0-100%)."""
+        self.dsp.apply_state(voice_clarity=level)
         pkt = make_voice_clarity_report(level)
         resp = self.send_and_receive(pkt)
         return resp.is_successful()
 
+    def set_dsp_bypass(self, bypass: bool) -> bool:
+        """Toggle 24-Bit Stereo DAC Direct Bypass on the standalone DSP engine."""
+        return self.dsp.set_bypass(bypass)
+
     def set_voice_preset(self, preset_key: str, enabled: bool = True) -> bool:
-        """Apply a microphone voice changer preset via EasyEffects input pipeline."""
-        return self.easyeffects.apply_voice_preset(preset_key, enabled=enabled)
+        """Apply a microphone voice changer preset via standalone DSP pipeline."""
+        return self.dsp.apply_voice_preset(preset_key, enabled=enabled)
 
     def get_voice_preset(self) -> str:
         """Get the active voice changer preset name."""
-        return self.easyeffects.get_active_voice_preset()
+        return self.dsp.get_active_voice_preset()
 
     def set_voice_monitor(self, enabled: bool) -> bool:
         """Enable or disable microphone monitoring (listening to voice effects in headset)."""
-        return self.easyeffects.set_microphone_monitoring(enabled)
+        return self.dsp.set_microphone_monitoring(enabled)
 
     def get_voice_monitor(self) -> bool:
         """Check if microphone monitoring of voice effects is active."""
-        return self.easyeffects.get_microphone_monitoring()
+        return self.dsp.get_microphone_monitoring()
 
     def get_device_info(self) -> Dict[str, Any]:
         """Query firmware version, serial number, and hardware details.
@@ -478,9 +485,11 @@ class BlackSharkV2:
             "serial_raw": "Unknown",
             "is_custom_serial": False,
             "interface_number": self._dev_info.get("interface_number") if self._dev_info else TARGET_HID_INTERFACE,
-            "voice_preset": self.easyeffects.get_active_voice_preset(),
-            "voice_fx_enabled": self.easyeffects.voice_enabled,
-            "voice_monitor_enabled": self.easyeffects.get_microphone_monitoring(),
+            "dsp_engine": "Standalone PipeWire DSP",
+            "dsp_running": self.dsp.is_running(),
+            "voice_preset": self.dsp.get_active_voice_preset(),
+            "voice_fx_enabled": self.dsp.voice_enabled,
+            "voice_monitor_enabled": self.dsp.get_microphone_monitoring(),
         }
 
         # 1. Determine Firmware Version

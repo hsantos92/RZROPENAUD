@@ -22,7 +22,11 @@ from rzropenaud_io.device import (
     RazerNotFoundError,
     RazerPermissionError,
 )
-from rzropenaud_io.easyeffects import VOICE_PRESETS, EasyEffectsBridge
+from rzropenaud_io.dsp_engine import (
+    VOICE_PRESETS,
+    StandaloneDspEngine,
+    install_systemd_service,
+)
 from rzropenaud_io.notify import DesktopNotifier
 
 
@@ -93,7 +97,7 @@ Examples:
         type=str,
         metavar="PRESET",
         choices=["off", "normal", "deep", "female", "child", "robotic", "monster", "radio"],
-        help="Apply microphone voice changer preset via EasyEffects (off, deep, female, child, robotic, monster, radio).",
+        help="Apply microphone voice changer preset via standalone PipeWire DSP (off, deep, female, child, robotic, monster, radio).",
     )
     parser.add_argument(
         "--list-voice-fx",
@@ -105,6 +109,11 @@ Examples:
         choices=["on", "off"],
         dest="voice_sidetone",
         help="Enable or disable Voice FX sidetone / monitoring (listen to voice effects in your headset).",
+    )
+    parser.add_argument(
+        "--install-dsp-service",
+        action="store_true",
+        help="Install and enable the standalone rzropenaud-dsp systemd user service.",
     )
 
     # Serial Number Configuration
@@ -177,6 +186,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.voice_fx is not None,
         args.voice_sidetone is not None,
         args.list_voice_fx,
+        args.install_dsp_service,
         args.set_serial is not None,
         args.clear_serial,
         args.status,
@@ -187,28 +197,32 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.list_voice_fx:
-        print("Available Microphone Voice Changer Presets (EasyEffects):")
+        print("Available Microphone Voice Changer Presets (Standalone PipeWire DSP):")
         for key, info in VOICE_PRESETS.items():
             print(f"  {key:<10} - {info['title']}: {info['subtitle']}")
         return 0
 
+    if args.install_dsp_service:
+        unit_path = install_systemd_service(enable=True)
+        print(f"✓ Installed and enabled standalone DSP service: {unit_path}")
+
     # Handle voice preset changes
     if args.voice_fx is not None:
-        ee = EasyEffectsBridge()
+        dsp = StandaloneDspEngine()
         enabled = args.voice_fx not in ("off", "normal")
-        ee.apply_voice_preset(args.voice_fx, enabled=enabled, sync=True)
+        dsp.apply_voice_preset(args.voice_fx, enabled=enabled, sync=True)
         preset_info = VOICE_PRESETS.get(args.voice_fx.lower(), {})
         title = preset_info.get("title", args.voice_fx)
         if enabled:
-            print(f"✓ Microphone voice changer set to '{title}' (EasyEffects)")
+            print(f"✓ Microphone voice changer set to '{title}' (Standalone PipeWire DSP)")
         else:
             print("✓ Microphone voice changer disabled (Passthrough)")
 
     # Handle voice sidetone (monitoring)
     if args.voice_sidetone is not None:
-        ee = EasyEffectsBridge()
+        dsp = StandaloneDspEngine()
         mon_enabled = args.voice_sidetone == "on"
-        ee.set_microphone_monitoring(mon_enabled)
+        dsp.set_microphone_monitoring(mon_enabled)
         state_str = "Enabled" if mon_enabled else "Disabled"
         print(f"✓ Voice FX Sidetone (monitoring in headset) {state_str}")
 
@@ -250,6 +264,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"Interface:        {info['interface_number']}")
                 print(f"Firmware:         {info['firmware_version']}")
                 print(f"Serial Number:    {info['serial_number']}")
+                dsp_state = "Running" if info.get("dsp_running") else "Stopped"
+                print(f"DSP Engine:       {info.get('dsp_engine', 'Standalone PipeWire DSP')} ({dsp_state})")
                 voice_status = f"{info.get('voice_preset', 'off')} ({'Enabled' if info.get('voice_fx_enabled') else 'Disabled'})"
                 print(f"Voice Changer:    {voice_status}")
                 voice_mon = "Enabled" if info.get("voice_monitor_enabled") else "Disabled"

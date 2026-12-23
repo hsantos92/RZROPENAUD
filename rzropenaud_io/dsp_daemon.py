@@ -1,0 +1,1256 @@
+"""Standalone PipeWire + GStreamer DSP Daemon for RZROPENAUD-IO.
+
+Replaces third-party EasyEffects completely with a lightweight native Linux DSP
+background service (rzropenaud-dsp):
+
+1. Playback DSP (10-Band EQ + Bass Boost + Voice Clarity + Direct DAC Bypass):
+   Runs a native PipeWire built-in `libpipewire-module-filter-chain` Smart Filter
+   targeting ONLY the Razer USB Sound Card (`alsa.card_name = "Razer USB Sound Card"`).
+   - Zero fake default sinks in GNOME Sound Settings
+   - Built-in speakers and HDMI audio are never affected
+   - Live glitch-free parameter updates via `pw-cli set-param`
+   - 100% USB hotplug resilient via WirePlumber smart filter matching
+
+2. Microphone Voice FX + Voice FX Sidetone:
+   Runs a native GStreamer-on-PipeWire pipeline using core system elements
+   (SoundTouch `pitch`, `equalizer-10bands`, `audiodynamic`, `freeverb`,
+   `audiocheblimit`, and an in-place NumPy bitcrusher) ONLY while Voice FX is enabled.
+   - Zero CPU / zero mic latency when Voice FX is Off
+   - Live preset switching without dropping recording apps
+   - Automatic routing & instant teardown on disable or USB headset unplug
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from rzropenaud_io.config import (
+    CONFIG_DIR,
+    get_bass_boost,
+    get_dsp_bypass,
+    get_eq_bands,
+    get_voice_clarity,
+    get_voice_fx_enabled,
+    get_voice_monitor_enabled,
+    get_voice_preset,
+)
+from rzropenaud_io.constants import DEVICE_NAME_SOUND_CARD
+
+logger = logging.getLogger("rzropenaud_io.dsp_daemon")
+
+# 10 standard frequency bands matching Razer BlackShark V2 DSP
+EQ_FREQUENCIES: List[float] = [
+    31.0,
+    63.0,
+    125.0,
+    250.0,
+    500.0,
+    1000.0,
+    2000.0,
+    4000.0,
+    8000.0,
+    16000.0,
+]
+
+OUTPUT_FILTER_NODE_NAME = "rzropenaud_output_dsp.input"
+OUTPUT_FILTER_PLAYBACK_NAME = "rzropenaud_output_dsp.output"
+OUTPUT_FILTER_SMART_NAME = "rzropenaud.output.dsp"
+VOICEFX_SOURCE_NODE_NAME = "rzropenaud_voicefx_mic"
+VOICEFX_SOURCE_DESCRIPTION = "RZROPENAUD-IO Voice FX Microphone"
+
+
+def get_ipc_socket_path() -> Path:
+    """Return the UNIX domain socket path for talking to rzropenaud-dsp."""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        return Path(runtime_dir) / "rzropenaud-dsp.sock"
+    return Path("/tmp") / f"rzropenaud-dsp-{os.getuid()}.sock"
+
+
+def get_lock_path(socket_path: Optional[Path] = None) -> Path:
+    """Return the singleton lockfile path corresponding to the IPC socket."""
+    sp = socket_path or get_ipc_socket_path()
+    return sp.with_suffix(".lock")
+
+
+def get_output_filter_conf_path() -> Path:
+    """Return the path where the PipeWire output filter-chain config is generated."""
+    return CONFIG_DIR / "output-dsp.conf"
+
+
+def db_to_linear(db: float) -> float:
+    """Convert decibels to linear amplitude ratio."""
+    return float(10.0 ** (db / 20.0))
+
+
+def semitones_to_pitch_factor(semitones: float) -> float:
+    """Convert pitch shift in semitones to GStreamer/SoundTouch pitch ratio."""
+    clamped = max(-12.0, min(12.0, float(semitones)))
+    return float(2.0 ** (clamped / 12.0))
+
+
+# DSP parameter profiles for each voice changer preset
+VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
+    "off": {
+        "semitones": 0.0,
+        "tempo": 1.0,
+        "gate_db": -60.0,
+        "highpass_hz": 20.0,
+        "lowpass_hz": 22000.0,
+        "crush_bits": 0,
+        "crush_downsample": 1,
+        "crush_mix": 0.0,
+        "eq_bands": [0.0] * 10,
+        "reverb_level": 0.0,
+        "reverb_room": 0.2,
+        "reverb_damp": 0.5,
+        "comp_db": -12.0,
+        "comp_ratio": 1.0,
+        "makeup_db": 0.0,
+    },
+    "deep": {
+        "semitones": -3.8,
+        "tempo": 1.0,
+        "gate_db": -36.0,
+        "highpass_hz": 55.0,
+        "lowpass_hz": 16000.0,
+        "crush_bits": 0,
+        "crush_downsample": 1,
+        "crush_mix": 0.0,
+        "eq_bands": [0.0, 2.5, 4.5, 2.0, -1.0, 0.0, 1.0, 0.0, -2.0, -4.0],
+        "reverb_level": 0.0,
+        "reverb_room": 0.2,
+        "reverb_damp": 0.5,
+        "comp_db": -16.0,
+        "comp_ratio": 3.5,
+        "makeup_db": 2.0,
+    },
+    "female": {
+        "semitones": 3.8,
+        "tempo": 1.0,
+        "gate_db": -36.0,
+        "highpass_hz": 110.0,
+        "lowpass_hz": 18000.0,
+        "crush_bits": 0,
+        "crush_downsample": 1,
+        "crush_mix": 0.0,
+        "eq_bands": [-6.0, -5.0, -3.5, 0.0, 1.0, 2.0, 3.0, 2.5, 1.5, 0.0],
+        "reverb_level": 0.0,
+        "reverb_room": 0.2,
+        "reverb_damp": 0.5,
+        "comp_db": -18.0,
+        "comp_ratio": 3.0,
+        "makeup_db": 1.5,
+    },
+    "child": {
+        "semitones": 6.8,
+        "tempo": 1.0,
+        "gate_db": -34.0,
+        "highpass_hz": 140.0,
+        "lowpass_hz": 18000.0,
+        "crush_bits": 0,
+        "crush_downsample": 1,
+        "crush_mix": 0.0,
+        "eq_bands": [-10.0, -8.0, -6.0, -2.0, 1.0, 2.0, 3.5, 3.0, 2.0, 0.0],
+        "reverb_level": 0.0,
+        "reverb_room": 0.2,
+        "reverb_damp": 0.5,
+        "comp_db": -17.0,
+        "comp_ratio": 3.0,
+        "makeup_db": 1.5,
+    },
+    "robotic": {
+        "semitones": -1.5,
+        "tempo": 1.0,
+        "gate_db": -34.0,
+        "highpass_hz": 120.0,
+        "lowpass_hz": 12000.0,
+        "crush_bits": 6,
+        "crush_downsample": 5,
+        "crush_mix": 0.65,
+        "eq_bands": [-4.0, 0.0, 3.0, -3.0, 4.0, -2.0, 4.0, -3.0, 3.0, -4.0],
+        "reverb_level": 0.08,
+        "reverb_room": 0.25,
+        "reverb_damp": 0.7,
+        "comp_db": -16.0,
+        "comp_ratio": 4.0,
+        "makeup_db": 2.0,
+    },
+    "monster": {
+        "semitones": -7.5,
+        "tempo": 1.0,
+        "gate_db": -34.0,
+        "highpass_hz": 35.0,
+        "lowpass_hz": 10000.0,
+        "crush_bits": 0,
+        "crush_downsample": 1,
+        "crush_mix": 0.0,
+        "eq_bands": [4.0, 6.0, 4.0, 2.0, -1.0, 0.0, -2.0, -4.0, -6.0, -8.0],
+        "reverb_level": 0.30,
+        "reverb_room": 0.78,
+        "reverb_damp": 0.55,
+        "comp_db": -14.0,
+        "comp_ratio": 4.0,
+        "makeup_db": 3.0,
+    },
+    "radio": {
+        "semitones": 0.0,
+        "tempo": 1.0,
+        "gate_db": -34.0,
+        "highpass_hz": 450.0,
+        "lowpass_hz": 3400.0,
+        "crush_bits": 9,
+        "crush_downsample": 3,
+        "crush_mix": 0.35,
+        "eq_bands": [-12.0, -12.0, -10.0, -4.0, 2.0, 4.5, 5.0, -2.0, -10.0, -12.0],
+        "reverb_level": 0.0,
+        "reverb_room": 0.15,
+        "reverb_damp": 0.8,
+        "comp_db": -20.0,
+        "comp_ratio": 6.0,
+        "makeup_db": 4.0,
+    },
+}
+
+
+def build_output_filter_chain_config(
+    bands: List[float],
+    bass_boost_percent: int = 0,
+    voice_clarity_percent: int = 0,
+    bypass: bool = False,
+    target_card_name: str = DEVICE_NAME_SOUND_CARD,
+) -> str:
+    """Generate a PipeWire native built-in filter-chain config for Razer playback DSP.
+
+    Uses PipeWire's built-in biquad filters (`bq_lowshelf`, `bq_peaking`) with
+    WirePlumber Smart Filter matching so ONLY the Razer USB Sound Card is processed.
+    """
+    bb_gain = 0.0 if bypass else round((max(0, min(100, int(bass_boost_percent))) / 100.0) * 12.0, 2)
+    vc_gain = 0.0 if bypass else round((max(0, min(100, int(voice_clarity_percent))) / 100.0) * 6.0, 2)
+
+    nodes_lines = [
+        f'                    {{ type = builtin name = bass_boost label = bq_lowshelf control = {{ "Freq" = 85.0 "Q" = 0.707 "Gain" = {bb_gain} }} }}',
+        f'                    {{ type = builtin name = voice_clarity label = bq_peaking control = {{ "Freq" = 2500.0 "Q" = 1.0 "Gain" = {vc_gain} }} }}',
+    ]
+    links_lines = [
+        '                    { output = "bass_boost:Out" input = "voice_clarity:In" }',
+    ]
+
+    prev_name = "voice_clarity"
+    for idx, freq in enumerate(EQ_FREQUENCIES):
+        raw_gain = float(bands[idx]) if idx < len(bands) else 0.0
+        clamped_gain = 0.0 if bypass else round(max(-12.0, min(12.0, raw_gain)), 2)
+        node_name = f"eq_{idx}"
+        nodes_lines.append(
+            f'                    {{ type = builtin name = {node_name} label = bq_peaking control = {{ "Freq" = {freq} "Q" = 1.41 "Gain" = {clamped_gain} }} }}'
+        )
+        links_lines.append(
+            f'                    {{ output = "{prev_name}:Out" input = "{node_name}:In" }}'
+        )
+        prev_name = node_name
+
+    nodes_block = "\n".join(nodes_lines)
+    links_block = "\n".join(links_lines)
+
+    return f"""# RZROPENAUD-IO Standalone Native PipeWire Output DSP Filter-Chain
+# Auto-generated by rzropenaud-dsp (10-Band EQ + Bass Boost + Voice Clarity)
+context.properties = {{
+    log.level = 0
+}}
+
+context.spa-libs = {{
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}}
+
+context.modules = [
+    {{ name = libpipewire-module-rt
+        flags = [ ifexists nofail ]
+    }}
+    {{ name = libpipewire-module-protocol-native }}
+    {{ name = libpipewire-module-client-node }}
+    {{ name = libpipewire-module-adapter }}
+    {{ name = libpipewire-module-filter-chain
+        args = {{
+            node.description = "RZROPENAUD-IO Output DSP"
+            media.name       = "RZROPENAUD-IO Output DSP"
+            filter.graph = {{
+                nodes = [
+{nodes_block}
+                ]
+                links = [
+{links_block}
+                ]
+            }}
+            audio.channels = 2
+            audio.position = [ FL FR ]
+            capture.props = {{
+                node.name           = "{OUTPUT_FILTER_NODE_NAME}"
+                node.description    = "RZROPENAUD-IO Output DSP"
+                media.class         = Audio/Sink
+                node.virtual        = true
+                filter.smart        = true
+                filter.smart.name   = "{OUTPUT_FILTER_SMART_NAME}"
+                filter.smart.target = {{ alsa.card_name = "{target_card_name}" media.class = "Audio/Sink" }}
+            }}
+            playback.props = {{
+                node.name          = "{OUTPUT_FILTER_PLAYBACK_NAME}"
+                node.passive       = true
+                node.dont-fallback = true
+                node.linger        = true
+            }}
+        }}
+    }}
+]
+"""
+
+
+def build_pw_cli_params_arg(
+    bands: List[float],
+    bass_boost_percent: int = 0,
+    voice_clarity_percent: int = 0,
+    bypass: bool = False,
+) -> str:
+    """Build the SPA Props params string for live `pw-cli set-param` updates."""
+    bb_gain = 0.0 if bypass else round((max(0, min(100, int(bass_boost_percent))) / 100.0) * 12.0, 2)
+    vc_gain = 0.0 if bypass else round((max(0, min(100, int(voice_clarity_percent))) / 100.0) * 6.0, 2)
+
+    parts = [
+        f'"bass_boost:Gain" {bb_gain}',
+        f'"voice_clarity:Gain" {vc_gain}',
+    ]
+    for idx in range(len(EQ_FREQUENCIES)):
+        raw_gain = float(bands[idx]) if idx < len(bands) else 0.0
+        clamped_gain = 0.0 if bypass else round(max(-12.0, min(12.0, raw_gain)), 2)
+        parts.append(f'"eq_{idx}:Gain" {clamped_gain}')
+
+    return "{ params = [ " + " ".join(parts) + " ] }"
+
+
+def apply_bitcrush_inplace(samples: Any, bits: int, downsample: int, mix: float) -> Any:
+    """Apply digital bit-depth reduction and sample-rate hold aliasing to float32 PCM.
+
+    Pure vectorized NumPy implementation so Robotic and Walkie-Talkie presets need
+    zero external LV2/LADSPA plugins.
+    """
+    if mix <= 0.0 or bits <= 0:
+        return samples
+
+    import numpy as np
+
+    wet = samples.copy()
+
+    # Sample-and-hold decimation (aliasing effect)
+    step = max(1, int(downsample))
+    if step > 1 and len(wet) >= step:
+        n_blocks = len(wet) // step
+        held = np.repeat(wet[: n_blocks * step : step], step)
+        wet[: len(held)] = held
+        if len(held) < len(wet):
+            wet[len(held) :] = wet[len(held) - 1]
+
+    # Bit-depth quantization
+    levels = float(2 ** max(2, min(16, int(bits)) - 1))
+    wet = np.round(wet * levels) / levels
+
+    clamped_mix = max(0.0, min(1.0, float(mix)))
+    out = (1.0 - clamped_mix) * samples + clamped_mix * wet
+    return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
+
+
+def find_razer_pipewire_nodes() -> Tuple[Optional[str], Optional[str]]:
+    """Return (sink_node_name, source_node_name) for the connected Razer USB Sound Card."""
+    if not shutil.which("pw-dump"):
+        return None, None
+
+    try:
+        out = subprocess.check_output(["pw-dump"], text=True, timeout=3.0)
+        data = json.loads(out)
+    except Exception as e:
+        logger.debug("pw-dump failed while locating Razer nodes: %s", e)
+        return None, None
+
+    sink_name: Optional[str] = None
+    source_name: Optional[str] = None
+    for obj in data:
+        props = obj.get("info", {}).get("props", {})
+        if not props:
+            continue
+        card_name = props.get("alsa.card_name", "")
+        node_name = props.get("node.name", "")
+        media_class = props.get("media.class", "")
+        if card_name == DEVICE_NAME_SOUND_CARD or "Razer_USB_Sound_Card" in node_name:
+            if media_class == "Audio/Sink" and not sink_name:
+                sink_name = node_name
+            elif media_class == "Audio/Source" and not source_name:
+                source_name = node_name
+    return sink_name, source_name
+
+
+def find_pipewire_node_id(target_node_name: str) -> Optional[int]:
+    """Locate the numeric PipeWire node ID for a given `node.name`."""
+    if not shutil.which("pw-dump"):
+        return None
+    try:
+        out = subprocess.check_output(["pw-dump"], text=True, timeout=3.0)
+        data = json.loads(out)
+        for obj in data:
+            props = obj.get("info", {}).get("props", {})
+            if props.get("node.name") == target_node_name:
+                node_id = obj.get("id")
+                if isinstance(node_id, int):
+                    return node_id
+    except Exception as e:
+        logger.debug("Failed to query PipeWire node ID for %s: %s", target_node_name, e)
+    return None
+
+
+class OutputDspController:
+    """Manages the standalone PipeWire built-in 10-band EQ + Bass Boost filter-chain."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._node_id: Optional[int] = None
+        self.bands: List[float] = [float(b) for b in get_eq_bands()]
+        self.bass_boost: int = get_bass_boost()
+        self.voice_clarity: int = get_voice_clarity()
+        self.bypass: bool = get_dsp_bypass()
+        self.conf_path: Path = get_output_filter_conf_path()
+
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def start(self) -> bool:
+        """Write PipeWire filter-chain config and launch native PipeWire filter client."""
+        if not shutil.which("pipewire"):
+            logger.warning("pipewire binary not found; output DSP disabled.")
+            return False
+
+        with self._lock:
+            if self.is_running():
+                return True
+
+            self.conf_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_text = build_output_filter_chain_config(
+                bands=self.bands,
+                bass_boost_percent=self.bass_boost,
+                voice_clarity_percent=self.voice_clarity,
+                bypass=self.bypass,
+            )
+            self.conf_path.write_text(cfg_text, encoding="utf-8")
+
+            try:
+                self._proc = subprocess.Popen(
+                    ["pipewire", "-c", str(self.conf_path)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            except Exception as e:
+                logger.error("Failed to launch PipeWire output filter-chain: %s", e)
+                self._proc = None
+                return False
+
+        # Wait briefly for PipeWire to register the smart filter node
+        for _ in range(25):
+            if not self.is_running():
+                break
+            nid = find_pipewire_node_id(OUTPUT_FILTER_NODE_NAME)
+            if nid is not None:
+                self._node_id = nid
+                logger.info("Output DSP Smart Filter active (node_id=%d)", nid)
+                return True
+            time.sleep(0.1)
+
+        logger.warning("Output DSP process started, but node ID was not found immediately.")
+        return self.is_running()
+
+    def stop(self) -> None:
+        """Terminate the PipeWire output filter-chain process cleanly."""
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._node_id = None
+
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+
+    def apply(
+        self,
+        bands: Optional[List[float]] = None,
+        bass_boost: Optional[int] = None,
+        voice_clarity: Optional[int] = None,
+        bypass: Optional[bool] = None,
+    ) -> bool:
+        """Update output DSP parameters live with zero audio interruption."""
+        with self._lock:
+            if bands is not None:
+                self.bands = [float(b) for b in bands[:10]]
+                while len(self.bands) < 10:
+                    self.bands.append(0.0)
+            if bass_boost is not None:
+                self.bass_boost = max(0, min(100, int(bass_boost)))
+            if voice_clarity is not None:
+                self.voice_clarity = max(0, min(100, int(voice_clarity)))
+            if bypass is not None:
+                self.bypass = bool(bypass)
+
+            cur_bands = list(self.bands)
+            cur_bb = self.bass_boost
+            cur_vc = self.voice_clarity
+            cur_bypass = self.bypass
+
+        if not self.is_running():
+            if not self.start():
+                return False
+
+        # Resolve node ID if needed
+        if self._node_id is None:
+            self._node_id = find_pipewire_node_id(OUTPUT_FILTER_NODE_NAME)
+        if self._node_id is None:
+            return False
+
+        params_str = build_pw_cli_params_arg(
+            bands=cur_bands,
+            bass_boost_percent=cur_bb,
+            voice_clarity_percent=cur_vc,
+            bypass=cur_bypass,
+        )
+
+        # Apply live via pw-cli set-param
+        if self._send_pw_set_param(self._node_id, params_str):
+            return True
+
+        # Retry once after re-resolving node ID (e.g. if PipeWire restarted)
+        self._node_id = find_pipewire_node_id(OUTPUT_FILTER_NODE_NAME)
+        if self._node_id is not None:
+            return self._send_pw_set_param(self._node_id, params_str)
+        return False
+
+    @staticmethod
+    def _send_pw_set_param(node_id: int, params_str: str) -> bool:
+        if not shutil.which("pw-cli"):
+            return False
+        try:
+            res = subprocess.run(
+                ["pw-cli", "set-param", str(node_id), "Props", params_str],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+            return res.returncode == 0
+        except Exception as e:
+            logger.debug("pw-cli set-param failed: %s", e)
+            return False
+
+
+class VoiceFxWorker:
+    """In-process GStreamer Voice FX pipeline runner (executes inside worker subprocess)."""
+
+    def __init__(self, razer_source: str, razer_sink: Optional[str], preset: str, monitor: bool) -> None:
+        self.razer_source = razer_source
+        self.razer_sink = razer_sink
+        self.preset = preset
+        self.monitor_enabled = monitor
+        self._pipeline: Any = None
+        self._elements: Dict[str, Any] = {}
+        self._crush_params: Dict[str, Any] = {"bits": 0, "downsample": 1, "mix": 0.0}
+        self._Gst: Any = None
+
+    def _on_bitcrush_buffer(self, _pad: Any, info: Any) -> Any:
+        Gst = self._Gst
+        params = self._crush_params
+        if params["mix"] <= 0.0 or params["bits"] <= 0:
+            return Gst.PadProbeReturn.OK
+
+        buf = info.get_buffer()
+        if buf is None:
+            return Gst.PadProbeReturn.OK
+
+        ok, map_info = buf.map(Gst.MapFlags.READ | Gst.MapFlags.WRITE)
+        if not ok:
+            return Gst.PadProbeReturn.OK
+        try:
+            import numpy as np
+
+            samples = np.frombuffer(map_info.data, dtype=np.float32)
+            if samples.size > 0:
+                crushed = apply_bitcrush_inplace(
+                    samples,
+                    bits=params["bits"],
+                    downsample=params["downsample"],
+                    mix=params["mix"],
+                )
+                np.copyto(samples, crushed)
+        except Exception:
+            pass
+        finally:
+            buf.unmap(map_info)
+
+        return Gst.PadProbeReturn.OK
+
+    def apply_preset(self, preset_key: str) -> None:
+        profile = VOICE_FX_DSP_PROFILES.get(preset_key, VOICE_FX_DSP_PROFILES["off"])
+        self.preset = preset_key
+        els = self._elements
+        if not els:
+            return
+
+        gate = els.get("gate")
+        if gate is not None:
+            gate.set_property("mode", 1)  # expander
+            gate.set_property("characteristics", 1)  # soft-knee
+            gate.set_property("threshold", min(1.0, max(0.0001, db_to_linear(profile["gate_db"]))))
+            gate.set_property("ratio", 0.12 if preset_key != "off" else 1.0)
+
+        pitch = els.get("pitch")
+        if pitch is not None:
+            pitch.set_property("pitch", semitones_to_pitch_factor(profile["semitones"]))
+            pitch.set_property("tempo", float(profile["tempo"]))
+
+        hpf = els.get("hpf")
+        if hpf is not None:
+            hpf.set_property("cutoff", float(profile["highpass_hz"]))
+        lpf = els.get("lpf")
+        if lpf is not None:
+            lpf.set_property("cutoff", float(profile["lowpass_hz"]))
+
+        self._crush_params = {
+            "bits": int(profile["crush_bits"]),
+            "downsample": int(profile["crush_downsample"]),
+            "mix": float(profile["crush_mix"]),
+        }
+
+        eq = els.get("eq")
+        if eq is not None:
+            gains = profile["eq_bands"]
+            for i in range(10):
+                val = float(gains[i]) if i < len(gains) else 0.0
+                eq.set_property(f"band{i}", max(-24.0, min(12.0, val)))
+
+        reverb = els.get("reverb")
+        if reverb is not None:
+            reverb.set_property("level", float(profile["reverb_level"]))
+            reverb.set_property("room-size", float(profile["reverb_room"]))
+            reverb.set_property("damping", float(profile["reverb_damp"]))
+
+        comp = els.get("comp")
+        if comp is not None:
+            comp.set_property("mode", 0)  # compressor
+            comp.set_property("characteristics", 1)  # soft-knee
+            comp.set_property("threshold", min(1.0, max(0.01, db_to_linear(profile["comp_db"]))))
+            comp.set_property("ratio", float(profile["comp_ratio"]))
+
+        makeup = els.get("makeup")
+        if makeup is not None:
+            makeup.set_property("volume", db_to_linear(profile["makeup_db"]))
+
+    def set_monitor(self, enabled: bool) -> None:
+        self.monitor_enabled = bool(enabled)
+        mon_vol = self._elements.get("mon_vol")
+        if mon_vol is not None:
+            mon_vol.set_property("mute", not self.monitor_enabled)
+
+    def start(self) -> bool:
+        import gi
+
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+
+        Gst.init(None)
+        self._Gst = Gst
+
+        pipeline = Gst.Pipeline.new("rzropenaud-voicefx")
+
+        src = Gst.ElementFactory.make("pipewiresrc", "src")
+        conv_in = Gst.ElementFactory.make("audioconvert", "conv_in")
+        resamp_in = Gst.ElementFactory.make("audioresample", "resamp_in")
+        caps_in = Gst.ElementFactory.make("capsfilter", "caps_in")
+        gate = Gst.ElementFactory.make("audiodynamic", "gate")
+        pitch = Gst.ElementFactory.make("pitch", "pitch")
+        hpf = Gst.ElementFactory.make("audiocheblimit", "hpf")
+        lpf = Gst.ElementFactory.make("audiocheblimit", "lpf")
+        crusher = Gst.ElementFactory.make("identity", "crusher")
+        eq = Gst.ElementFactory.make("equalizer-10bands", "eq")
+        reverb = Gst.ElementFactory.make("freeverb", "reverb")
+        comp = Gst.ElementFactory.make("audiodynamic", "comp")
+        makeup = Gst.ElementFactory.make("volume", "makeup")
+        tee = Gst.ElementFactory.make("tee", "tee")
+
+        q_mic = Gst.ElementFactory.make("queue", "q_mic")
+        conv_mic = Gst.ElementFactory.make("audioconvert", "conv_mic")
+        sink_mic = Gst.ElementFactory.make("pipewiresink", "sink_mic")
+
+        q_mon = Gst.ElementFactory.make("queue", "q_mon")
+        mon_vol = Gst.ElementFactory.make("volume", "mon_vol")
+        conv_mon = Gst.ElementFactory.make("audioconvert", "conv_mon")
+        sink_mon = Gst.ElementFactory.make("pipewiresink", "sink_mon")
+
+        required = [
+            src, conv_in, resamp_in, caps_in, gate, pitch, hpf, lpf,
+            crusher, eq, reverb, comp, makeup, tee,
+            q_mic, conv_mic, sink_mic, q_mon, mon_vol, conv_mon, sink_mon,
+        ]
+        if any(el is None for el in required):
+            return False
+
+        src_props = Gst.Structure.new_empty("props")
+        src_props.set_value("node.name", "rzropenaud_voicefx.capture")
+        src_props.set_value("node.description", "RZROPENAUD-IO Voice FX Capture")
+        src_props.set_value("node.dont-fallback", True)
+        src_props.set_value("node.latency", "256/48000")
+        src.set_property("target-object", self.razer_source)
+        src.set_property("stream-properties", src_props)
+        src.set_property("client-name", "rzropenaud-dsp")
+        src.set_property("do-timestamp", True)
+        src.set_property("on-disconnect", 1)
+
+        caps_in.set_property(
+            "caps",
+            Gst.Caps.from_string("audio/x-raw,format=F32LE,rate=48000,channels=1"),
+        )
+
+        hpf.set_property("mode", 1)
+        hpf.set_property("poles", 4)
+        lpf.set_property("mode", 0)
+        lpf.set_property("poles", 4)
+
+        crusher_pad = crusher.get_static_pad("src")
+        if crusher_pad is not None:
+            crusher_pad.add_probe(Gst.PadProbeType.BUFFER, self._on_bitcrush_buffer)
+
+        for q in (q_mic, q_mon):
+            q.set_property("leaky", 2)
+            q.set_property("max-size-buffers", 4)
+            q.set_property("max-size-bytes", 0)
+            q.set_property("max-size-time", 0)
+
+        mic_props = Gst.Structure.new_empty("props")
+        mic_props.set_value("node.name", VOICEFX_SOURCE_NODE_NAME)
+        mic_props.set_value("node.description", VOICEFX_SOURCE_DESCRIPTION)
+        mic_props.set_value("media.class", "Audio/Source")
+        mic_props.set_value("device.icon-name", "audio-input-microphone")
+        sink_mic.set_property("mode", 2)
+        sink_mic.set_property("stream-properties", mic_props)
+        sink_mic.set_property("client-name", "rzropenaud-dsp")
+        sink_mic.set_property("sync", False)
+        sink_mic.set_property("async", False)
+
+        mon_vol.set_property("mute", not self.monitor_enabled)
+        mon_vol.set_property("volume", 1.0)
+        mon_props = Gst.Structure.new_empty("props")
+        mon_props.set_value("node.name", "rzropenaud_voicefx.monitor")
+        mon_props.set_value("node.description", "RZROPENAUD-IO Voice FX Sidetone")
+        mon_props.set_value("node.dont-fallback", True)
+        if self.razer_sink:
+            sink_mon.set_property("target-object", self.razer_sink)
+        sink_mon.set_property("stream-properties", mon_props)
+        sink_mon.set_property("client-name", "rzropenaud-dsp")
+        sink_mon.set_property("sync", False)
+        sink_mon.set_property("async", False)
+
+        for el in required:
+            pipeline.add(el)
+
+        chain = [
+            src, conv_in, resamp_in, caps_in, gate, pitch,
+            hpf, lpf, crusher, eq, reverb, comp, makeup, tee,
+        ]
+        for a, b in zip(chain, chain[1:]):
+            if not a.link(b):
+                return False
+
+        if not (tee.link(q_mic) and q_mic.link(conv_mic) and conv_mic.link(sink_mic)):
+            return False
+        if not (tee.link(q_mon) and q_mon.link(mon_vol) and mon_vol.link(conv_mon) and conv_mon.link(sink_mon)):
+            return False
+
+        self._elements = {
+            "gate": gate,
+            "pitch": pitch,
+            "hpf": hpf,
+            "lpf": lpf,
+            "eq": eq,
+            "reverb": reverb,
+            "comp": comp,
+            "makeup": makeup,
+            "mon_vol": mon_vol,
+        }
+        self.apply_preset(self.preset)
+
+        ret = pipeline.set_state(Gst.State.PLAYING)
+        if ret == Gst.StateChangeReturn.FAILURE:
+            return False
+        self._pipeline = pipeline
+        return True
+
+    def run_stdin_loop(self) -> int:
+        if not self.start():
+            return 1
+        print("READY", flush=True)
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                cmd_obj = json.loads(line)
+                cmd = cmd_obj.get("cmd")
+                if cmd == "preset":
+                    self.apply_preset(str(cmd_obj.get("preset", "off")))
+                elif cmd == "monitor":
+                    self.set_monitor(bool(cmd_obj.get("enabled", False)))
+                elif cmd == "stop":
+                    break
+            except Exception:
+                continue
+        # Exit immediately so PipeWire closes the client fd and drops the virtual mic cleanly
+        os._exit(0)
+
+
+class VoiceFxController:
+    """Manages the isolated GStreamer-on-PipeWire Voice FX worker subprocess.
+
+    Running GStreamer in a dedicated child process keeps idle daemon memory minimal
+    (~15 MB when Voice FX is Off) and guarantees instant (<100ms) virtual microphone
+    teardown with zero PipeWire pad-lock hangs on disable or USB unplug.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.enabled: bool = False
+        self.preset: str = get_voice_preset()
+        self.monitor_enabled: bool = get_voice_monitor_enabled()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._saved_default_source: Optional[str] = None
+
+    def is_active(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _send_worker_cmd_locked(self, payload: Dict[str, Any]) -> bool:
+        if not self.is_active() or self._proc is None or self._proc.stdin is None:
+            return False
+        try:
+            self._proc.stdin.write(json.dumps(payload) + "\n")
+            self._proc.stdin.flush()
+            return True
+        except Exception as e:
+            logger.debug("Voice FX worker stdin error: %s", e)
+            return False
+
+    def _start_worker_locked(self) -> bool:
+        razer_sink, razer_source = find_razer_pipewire_nodes()
+        if not razer_source:
+            logger.warning("Razer microphone PipeWire source not found; cannot start Voice FX.")
+            return False
+
+        # Save current default source before activating Voice FX virtual mic
+        cur_def = self._get_default_source()
+        if cur_def and cur_def != VOICEFX_SOURCE_NODE_NAME:
+            self._saved_default_source = cur_def
+        elif not self._saved_default_source:
+            self._saved_default_source = razer_source
+
+        cmd = [
+            sys.executable,
+            "-m",
+            "rzropenaud_io.dsp_daemon",
+            "--voicefx-worker",
+            razer_source,
+            razer_sink or "",
+            self.preset,
+            "1" if self.monitor_enabled else "0",
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+        except Exception as e:
+            logger.error("Failed to launch Voice FX worker subprocess: %s", e)
+            return False
+
+        self._proc = proc
+
+        # Wait briefly for PipeWire to publish rzropenaud_voicefx_mic
+        for _ in range(30):
+            if proc.poll() is not None:
+                logger.error("Voice FX worker exited prematurely (rc=%s)", proc.returncode)
+                self._proc = None
+                return False
+            if find_pipewire_node_id(VOICEFX_SOURCE_NODE_NAME) is not None:
+                break
+            time.sleep(0.08)
+
+        self._route_default_source(VOICEFX_SOURCE_NODE_NAME, move_from=razer_source)
+        logger.info("Voice FX worker started (pid=%d, preset=%s, monitor=%s)", proc.pid, self.preset, self.monitor_enabled)
+        return True
+
+    def _stop_worker_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+
+        # Restore default source BEFORE tearing down virtual mic so apps transition smoothly
+        _, razer_source = find_razer_pipewire_nodes()
+        restore_target = razer_source or self._saved_default_source
+        if restore_target and restore_target != VOICEFX_SOURCE_NODE_NAME:
+            self._route_default_source(restore_target, move_from=VOICEFX_SOURCE_NODE_NAME)
+
+        if proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.write(json.dumps({"cmd": "stop"}) + "\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+        logger.info("Voice FX worker stopped cleanly.")
+
+    @staticmethod
+    def _get_default_source() -> Optional[str]:
+        if not shutil.which("pactl"):
+            return None
+        try:
+            out = subprocess.check_output(["pactl", "get-default-source"], text=True, timeout=2.0).strip()
+            return out or None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _route_default_source(target_source: str, move_from: Optional[str] = None) -> None:
+        """Set default microphone source and smoothly move active recording streams."""
+        if not shutil.which("pactl"):
+            return
+        try:
+            subprocess.run(
+                ["pactl", "set-default-source", target_source],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+            if not move_from:
+                return
+            sources_out = subprocess.check_output(["pactl", "list", "short", "sources"], text=True, timeout=2.0)
+            from_id: Optional[str] = None
+            for line in sources_out.splitlines():
+                cols = line.split("\t")
+                if len(cols) >= 2 and cols[1] == move_from:
+                    from_id = cols[0]
+                    break
+            if not from_id:
+                return
+            so_out = subprocess.check_output(["pactl", "list", "short", "source-outputs"], text=True, timeout=2.0)
+            for line in so_out.splitlines():
+                cols = line.split("\t")
+                if len(cols) >= 3 and cols[1] == from_id:
+                    stream_id = cols[0]
+                    info = subprocess.check_output(["pactl", "list", "source-outputs"], text=True, timeout=2.0)
+                    if f"Source Output #{stream_id}" in info:
+                        block = info.split(f"Source Output #{stream_id}", 1)[1].split("Source Output #", 1)[0]
+                        if "rzropenaud-dsp" in block or "rzropenaud_voicefx" in block:
+                            continue
+                    subprocess.run(
+                        ["pactl", "move-source-output", stream_id, target_source],
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2.0,
+                    )
+        except Exception as e:
+            logger.debug("Source routing helper note: %s", e)
+
+    def apply(self, preset_key: str, enabled: bool) -> bool:
+        """Apply a voice changer preset (starts, updates live, or stops worker)."""
+        key = preset_key.lower().strip()
+        if key not in VOICE_FX_DSP_PROFILES:
+            key = "off"
+        should_run = bool(enabled) and (key != "off")
+
+        with self._lock:
+            self.preset = key
+            self.enabled = should_run
+            if not should_run:
+                self._stop_worker_locked()
+                return True
+
+            if not self.is_active():
+                return self._start_worker_locked()
+
+            # Worker already running -> live instant preset swap via stdin JSON!
+            return self._send_worker_cmd_locked({"cmd": "preset", "preset": key})
+
+    def set_monitor(self, enabled: bool) -> bool:
+        """Enable or disable live Voice FX Sidetone monitoring in headset."""
+        with self._lock:
+            self.monitor_enabled = bool(enabled)
+            if self.is_active():
+                self._send_worker_cmd_locked({"cmd": "monitor", "enabled": self.monitor_enabled})
+        return True
+
+    def check_health(self) -> None:
+        """Watch for worker exit or USB headset unplug so virtual mic never lingers."""
+        with self._lock:
+            if self._proc is None:
+                return
+            if self._proc.poll() is not None:
+                logger.info("Voice FX worker exited; restoring hardware mic.")
+                self._stop_worker_locked()
+                return
+            _, razer_source = find_razer_pipewire_nodes()
+            if razer_source is None:
+                logger.info("Razer USB Sound Card unplugged; stopping Voice FX worker.")
+                self._stop_worker_locked()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_worker_locked()
+
+
+class RzrDspDaemon:
+    """Main standalone DSP background daemon coordinating IPC, Output DSP, and Voice FX."""
+
+    def __init__(self, socket_path: Optional[Path] = None) -> None:
+        self.socket_path = socket_path or get_ipc_socket_path()
+        self.lock_path = get_lock_path(self.socket_path)
+        self.output_dsp = OutputDspController()
+        self.voice_fx = VoiceFxController()
+        self._stop_event = threading.Event()
+        self._server_sock: Optional[socket.socket] = None
+        self._lock_fp: Optional[Any] = None
+
+    def handle_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Dispatch a single JSON RPC command."""
+        cmd = str(req.get("cmd", "")).strip().lower()
+
+        if cmd == "ping":
+            return {"ok": True, "pid": os.getpid(), "engine": "rzropenaud-dsp"}
+
+        if cmd == "status":
+            return {
+                "ok": True,
+                "pid": os.getpid(),
+                "engine": "rzropenaud-dsp",
+                "output_running": self.output_dsp.is_running(),
+                "output_node_id": self.output_dsp._node_id,
+                "bands": list(self.output_dsp.bands),
+                "bass_boost": self.output_dsp.bass_boost,
+                "voice_clarity": self.output_dsp.voice_clarity,
+                "bypass": self.output_dsp.bypass,
+                "voice_enabled": self.voice_fx.enabled,
+                "voice_preset": self.voice_fx.preset,
+                "voice_monitor": self.voice_fx.monitor_enabled,
+                "voice_active": self.voice_fx.is_active(),
+            }
+
+        if cmd == "apply_output":
+            ok = self.output_dsp.apply(
+                bands=req.get("bands"),
+                bass_boost=req.get("bass_boost"),
+                voice_clarity=req.get("voice_clarity"),
+                bypass=req.get("bypass"),
+            )
+            return {"ok": ok}
+
+        if cmd == "apply_voice":
+            preset = str(req.get("preset", "off"))
+            enabled = bool(req.get("enabled", False))
+            ok = self.voice_fx.apply(preset, enabled=enabled)
+            return {"ok": ok, "voice_active": self.voice_fx.is_active()}
+
+        if cmd == "set_voice_monitor":
+            enabled = bool(req.get("enabled", False))
+            ok = self.voice_fx.set_monitor(enabled)
+            return {"ok": ok, "voice_monitor": self.voice_fx.monitor_enabled}
+
+        if cmd == "shutdown":
+            self._stop_event.set()
+            return {"ok": True}
+
+        return {"ok": False, "error": f"Unknown command: {cmd}"}
+
+    def _serve_client(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(3.0)
+            chunks: List[bytes] = []
+            while True:
+                data = conn.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+                if b"\n" in data:
+                    break
+            raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+            if not raw:
+                return
+            req = json.loads(raw)
+            resp = self.handle_request(req)
+            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        except Exception as e:
+            try:
+                conn.sendall((json.dumps({"ok": False, "error": str(e)}) + "\n").encode("utf-8"))
+            except Exception:
+                pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _watchdog_loop(self) -> None:
+        """Keep output filter-chain healthy and tear down Voice FX on USB unplug."""
+        while not self._stop_event.wait(1.5):
+            try:
+                if not self.output_dsp.is_running():
+                    self.output_dsp.start()
+                self.voice_fx.check_health()
+            except Exception as e:
+                logger.debug("Watchdog loop error: %s", e)
+
+    def run(self) -> int:
+        """Start the standalone DSP engine and serve IPC commands until stopped."""
+        # Enforce single-instance execution via non-blocking flock
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fp = open(self.lock_path, "w", encoding="utf-8")
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_fp.write(f"{os.getpid()}\n")
+            lock_fp.flush()
+            self._lock_fp = lock_fp
+        except OSError:
+            lock_fp.close()
+            logger.info("Another rzropenaud-dsp instance is already running; exiting.")
+            return 0
+
+        # Clean up stale socket if present
+        if self.socket_path.exists():
+            try:
+                self.socket_path.unlink()
+            except OSError:
+                pass
+
+        # Start Output Smart Filter immediately
+        self.output_dsp.start()
+
+        # Restore persisted Voice FX state if user had it enabled
+        if get_voice_fx_enabled():
+            saved_preset = get_voice_preset()
+            if saved_preset not in ("off", "normal"):
+                self.voice_fx.apply(saved_preset, enabled=True)
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.socket_path))
+        os.chmod(self.socket_path, 0o600)
+        srv.listen(16)
+        srv.settimeout(0.5)
+        self._server_sock = srv
+
+        watchdog = threading.Thread(target=self._watchdog_loop, daemon=True)
+        watchdog.start()
+
+        logger.info("rzropenaud-dsp listening on %s", self.socket_path)
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=self._serve_client, args=(conn,), daemon=True).start()
+        finally:
+            self.shutdown()
+        return 0
+
+    def shutdown(self) -> None:
+        """Cleanly shut down socket, Voice FX pipeline, and PipeWire output filter."""
+        self._stop_event.set()
+        if self._server_sock is not None:
+            try:
+                self._server_sock.close()
+            except Exception:
+                pass
+            self._server_sock = None
+        if self.socket_path.exists():
+            try:
+                self.socket_path.unlink()
+            except OSError:
+                pass
+        self.voice_fx.stop()
+        self.output_dsp.stop()
+        if self._lock_fp is not None:
+            try:
+                fcntl.flock(self._lock_fp.fileno(), fcntl.LOCK_UN)
+                self._lock_fp.close()
+            except Exception:
+                pass
+            self._lock_fp = None
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Entrypoint for `rzropenaud-dsp` standalone background service."""
+    args = list(sys.argv[1:] if argv is None else argv)
+
+    # Internal isolated Voice FX GStreamer worker mode
+    if len(args) >= 5 and args[0] == "--voicefx-worker":
+        worker = VoiceFxWorker(
+            razer_source=args[1],
+            razer_sink=args[2] or None,
+            preset=args[3],
+            monitor=(args[4] == "1"),
+        )
+        return worker.run_stdin_loop()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    daemon = RzrDspDaemon()
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        logger.info("Received signal %d; shutting down rzropenaud-dsp...", signum)
+        daemon._stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+    return daemon.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

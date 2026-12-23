@@ -22,8 +22,14 @@ class TestConfigAndDeviceInfo(unittest.TestCase):
         self.orig_config_file = config_mod.CONFIG_FILE
         config_mod.CONFIG_DIR = Path(self.test_dir)
         config_mod.CONFIG_FILE = config_mod.CONFIG_DIR / "config.json"
+        self._dsp_avail_patch = patch("rzropenaud_io.dsp_engine.StandaloneDspEngine.is_available", return_value=False)
+        self._dsp_run_patch = patch("rzropenaud_io.dsp_engine.StandaloneDspEngine.ensure_running", return_value=False)
+        self._dsp_avail_patch.start()
+        self._dsp_run_patch.start()
 
     def tearDown(self):
+        self._dsp_run_patch.stop()
+        self._dsp_avail_patch.stop()
         config_mod.CONFIG_DIR = self.orig_config_dir
         config_mod.CONFIG_FILE = self.orig_config_file
         shutil.rmtree(self.test_dir, ignore_errors=True)

@@ -30,8 +30,16 @@ class TestRzrOpenAudGUI(unittest.TestCase):
         self.orig_config_file = config_mod.CONFIG_FILE
         config_mod.CONFIG_DIR = Path(self.test_dir)
         config_mod.CONFIG_FILE = config_mod.CONFIG_DIR / "config.json"
+        # Isolate standalone DSP daemon IPC during GUI unit tests
+        from unittest.mock import patch
+        self._dsp_avail_patch = patch("rzropenaud_io.dsp_engine.StandaloneDspEngine.is_available", return_value=False)
+        self._dsp_run_patch = patch("rzropenaud_io.dsp_engine.StandaloneDspEngine.ensure_running", return_value=False)
+        self._dsp_avail_patch.start()
+        self._dsp_run_patch.start()
 
     def tearDown(self):
+        self._dsp_run_patch.stop()
+        self._dsp_avail_patch.stop()
         config_mod.CONFIG_DIR = self.orig_config_dir
         config_mod.CONFIG_FILE = self.orig_config_file
         shutil.rmtree(self.test_dir, ignore_errors=True)
@@ -80,6 +88,8 @@ class TestRzrOpenAudGUI(unittest.TestCase):
         self.assertIsNotNone(win.fw_row)
         self.assertIsNotNone(win.sn_row)
         self.assertIsNotNone(win.edit_sn_btn)
+        self.assertIsNotNone(win.dsp_row)
+        self.assertIsNotNone(win.dsp_status_badge)
 
         # Verify Voice Changer group and components
         self.assertEqual(win.voice_group.get_title(), "Voice Changer")

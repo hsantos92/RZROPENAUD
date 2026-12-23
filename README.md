@@ -6,16 +6,17 @@
 
 > Linux CLI utility and native GNOME (GTK4/libadwaita) desktop application for the **Razer BlackShark V2** (Model **RZ04-0323**, USB **VID: 1532, PID: 0529**) designed for Arch Linux (GNOME / PipeWire).
 
-`RZROPENAUD-IO` provides direct control over the hardware DSP inside the Razer USB Sound Card (microphone volume, zero-latency sidetone, and mic boost) and integrates with **EasyEffects** on PipeWire to provide real-time 10-band headphone playback equalization and dynamic bass enhancement.
+`RZROPENAUD-IO` provides direct control over the hardware DSP inside the Razer USB Sound Card (microphone volume, zero-latency sidetone, and mic boost) and includes a **100% standalone built-in PipeWire + GStreamer DSP engine** (`rzropenaud-dsp`) for real-time 10-band headphone equalization, dynamic bass boost, vocal clarity, and microphone voice effects — **no third-party audio app (such as EasyEffects) required**.
 
 ---
 
 ## Features
 
+- **100% Standalone PipeWire DSP Engine (`rzropenaud-dsp`):** Built-in headless background daemon using PipeWire's native `libpipewire-module-filter-chain` Smart Filter (targeting ONLY the Razer headset, leaving built-in speakers/HDMI untouched) and native GStreamer DSP for microphone effects — zero dependency on EasyEffects or third-party LV2 suites.
 - **Hardware Sidetone (Mic Monitoring):** Configure zero-latency hardware sidetone level (`0` to `100%`) or toggle it on/off.
 - **Microphone Volume & Boost:** Adjust mic input gain and hardware boost directly on the audio chip.
-- **10-Band Equalizer:** Apply built-in tuned presets (`game`, `movie`, `music`, `voice`, `esports`, `flat`, `bass-boost`) or custom dB values across 10 bands (31Hz to 16kHz).
-- **Real-Time Voice Changer:** Native low-latency microphone voice effects via PipeWire & EasyEffects with tuned DSP chains (`deep`, `female`, `child`, `robotic`, `monster`, `radio`, `off`).
+- **10-Band Equalizer & Direct DAC Bypass:** Apply built-in tuned presets (`game`, `movie`, `music`, `voice`, `esports`, `flat`, `bass-boost`), drag live nodes on the 10-band curve (31Hz to 16kHz), or toggle pure `24-BIT STEREO DAC` bypass.
+- **Real-Time Voice Changer:** Built-in low-latency microphone voice effects (`deep`, `female`, `child`, `robotic`, `monster`, `radio`, `off`) with live Voice FX Sidetone monitoring (automatically muting hardware sidetone to 0% to prevent double feedback).
 - **Razer Standard 90-Byte HID Protocol:** Full implementation of OpenRazer's 90-byte packet structure with dynamic XOR checksum calculation and status acknowledgement verification.
 - **Direct DSP Memory Mapping:** High-fidelity register write fallback (Report ID `0x04`) reverse-engineered from Razer Synapse USB traffic captures.
 - **GNOME Desktop Integration:** State changes automatically trigger native desktop notifications via `notify-send`.
@@ -27,10 +28,10 @@
 
 ### 1. Install System Dependencies
 
-On Arch Linux, install `python-hidapi` (for USB HID communication), `python-gobject`, `gtk4`, `libadwaita` (for the native GNOME GUI), `libnotify` (for desktop alerts), and `easyeffects` with DSP plugins (for headphone playback EQ and bass boost):
+On Arch Linux, install `python-hidapi` (for USB HID communication), `python-gobject`, `gtk4`, `libadwaita` (for the native GNOME GUI), `libnotify` (for desktop alerts), and standard PipeWire/GStreamer audio runtime libraries (`pipewire`, `wireplumber`, `gst-plugin-pipewire`, `gst-plugins-good`, `gst-plugins-bad`, `python-numpy`):
 
 ```bash
-sudo pacman -S python-gobject gtk4 libadwaita python-hidapi libnotify easyeffects lsp-plugins-lv2 calf
+sudo pacman -S python-gobject gtk4 libadwaita python-hidapi libnotify pipewire wireplumber gst-plugin-pipewire gst-plugins-good gst-plugins-bad python-numpy
 ```
 
 ### 2. Configure Udev Rules (Rootless Access)
@@ -71,17 +72,22 @@ pip install -e .
 ./bin/rzropenaud-io --help
 ```
 
-### 4. EasyEffects Background Service & Tray Stability
+### 4. Standalone Background DSP Service (`rzropenaud-dsp`)
 
-`RZROPENAUD-IO` integrates with EasyEffects via PipeWire. To run EasyEffects as a background service:
+`RZROPENAUD-IO` includes its own ultra-lightweight headless PipeWire DSP daemon (`rzropenaud-dsp`) so your 10-band EQ, Bass Boost, and Voice FX persist in the background even when the GUI window is closed. Install and enable it as a systemd user service with one command:
+
 ```bash
-# Enable and start user service
-systemctl --user enable --now easyeffects.service
+rzropenaud-io --install-dsp-service
+```
+
+Check status at any time:
+```bash
+systemctl --user status rzropenaud-dsp.service
 ```
 
 > [!TIP]
-> **GNOME Shell / Dash-to-Panel Stability:**
-> On some GNOME Shell versions (GNOME 45–50+), an upstream bug in `gnome-shell-extension-appindicator` causes unhandled exceptions when parsing D-Bus menus with unparented submenus, which can freeze the desktop if right-clicking certain tray icons. `RZROPENAUD-IO` automatically configures `showTrayIcon=false` in `~/.config/easyeffects/db/easyeffectsrc` so EasyEffects runs cleanly in background mode without exporting a redundant tray icon.
+> **Smart Filter Hotplug & Device Isolation:**
+> The built-in playback DSP attaches via WirePlumber Smart Filters (`filter.smart = true`) exclusively to the `Razer USB Sound Card`. Built-in speakers and HDMI audio are never altered, and unplugging or re-plugging your headset seamlessly switches routing without requiring manual sound settings changes.
 
 ---
 <img width="2050" height="2514" alt="Screenshot From 2026-10-30 00-45-44" src="https://github.com/user-attachments/assets/9168bf03-975f-48dd-8efe-ddc07b1de9cd" />
@@ -134,7 +140,7 @@ usage: rzropenaud-io [-h] [--mic-volume 0-100] [--sidetone 0-100] [--eq PRESET|B
 # List available voice presets
 rzropenaud-io --list-voice-fx
 
-# Apply voice effects (real-time via PipeWire & EasyEffects)
+# Apply voice effects (real-time via Standalone PipeWire DSP)
 rzropenaud-io --voice-fx child
 rzropenaud-io --voice-fx robotic
 rzropenaud-io --voice-fx monster

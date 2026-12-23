@@ -21,8 +21,12 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from rzropenaud_io.config import (
     clear_custom_serial,
+    get_bass_boost,
     get_custom_serial,
+    get_dsp_bypass,
+    get_eq_bands,
     get_notifications_enabled,
+    get_voice_clarity,
     get_voice_fx_enabled,
     get_voice_monitor_enabled,
     get_voice_preset,
@@ -48,7 +52,7 @@ from rzropenaud_io.device import (
     RazerPermissionError,
     is_blackshark_connected,
 )
-from rzropenaud_io.easyeffects import VOICE_PRESETS, EasyEffectsBridge
+from rzropenaud_io.dsp_engine import VOICE_PRESETS, StandaloneDspEngine
 from rzropenaud_io.notify import DesktopNotifier
 
 logger = logging.getLogger(__name__)
@@ -518,22 +522,24 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
         self._poll_timer_id: Optional[int] = None
 
         # Equalizer interactive curve & DSP mode state
-        self.current_eq_bands: List[int] = list(EQ_PRESETS["flat"])
+        self.current_eq_bands: List[int] = list(get_eq_bands())
         self._dragging_eq_band: Optional[int] = None
         self._hovered_eq_band: Optional[int] = None
         self._eq_preset_buttons: Dict[str, Gtk.ToggleButton] = {}
         self._updating_eq_ui: bool = False
         self._custom_eq_timer: Optional[int] = None
         self._last_standard_eq_preset: str = "flat"
-        self._dsp_engine_enabled: bool = True
+        self._dsp_engine_enabled: bool = not get_dsp_bypass()
         self._updating_mode_ui: bool = False
         self._saved_hw_sidetone_before_voice: Optional[int] = None
 
         # Sub-navigation tab buttons
         self.nav_buttons: Dict[str, Gtk.ToggleButton] = {}
 
-        # Voice changer DSP state
-        self.easyeffects = EasyEffectsBridge()
+        # Standalone PipeWire + GStreamer DSP engine state
+        self.dsp = StandaloneDspEngine()
+        # Backwards-compatible alias
+        self.easyeffects = self.dsp
         self.voice_enabled: bool = get_voice_fx_enabled()
         self.voice_monitor_enabled: bool = get_voice_monitor_enabled()
         self.current_voice_preset: str = get_voice_preset()
@@ -930,7 +936,7 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
         self.bass_boost_row.add_prefix(Gtk.Image.new_from_icon_name("audio-volume-low-symbolic"))
 
         self.bass_boost_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
-        self.bass_boost_scale.set_value(0)
+        self.bass_boost_scale.set_value(get_bass_boost())
         self.bass_boost_scale.set_draw_value(True)
         self.bass_boost_scale.set_value_pos(Gtk.PositionType.RIGHT)
         self.bass_boost_scale.set_size_request(210, -1)
@@ -947,7 +953,7 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
         self.voice_clarity_row.add_prefix(Gtk.Image.new_from_icon_name("microphone-sensitivity-high-symbolic"))
 
         self.voice_clarity_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
-        self.voice_clarity_scale.set_value(0)
+        self.voice_clarity_scale.set_value(get_voice_clarity())
         self.voice_clarity_scale.set_draw_value(True)
         self.voice_clarity_scale.set_value_pos(Gtk.PositionType.RIGHT)
         self.voice_clarity_scale.set_size_request(210, -1)
@@ -957,11 +963,11 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
         self.enhancements_group.add(self.voice_clarity_row)
 
         # =====================================================================
-        # SECTION E: VOICE CHANGER GROUP (PipeWire / EasyEffects DSP)
+        # SECTION E: VOICE CHANGER GROUP (Standalone PipeWire + GStreamer DSP)
         # =====================================================================
         self.voice_group = Adw.PreferencesGroup(
             title="Voice Changer",
-            description="Real-time microphone transformation via PipeWire and EasyEffects",
+            description="Real-time standalone microphone transformation via native PipeWire DSP",
         )
         self.pref_page.add(self.voice_group)
 
@@ -1094,6 +1100,20 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
         self.sn_row.set_activatable_widget(self.edit_sn_btn)
         self.info_group.add(self.sn_row)
 
+        self.dsp_row = Adw.ActionRow(
+            title="Audio DSP Engine",
+            subtitle="Standalone PipeWire DSP (rzropenaud-dsp)",
+        )
+        self.dsp_row.add_prefix(Gtk.Image.new_from_icon_name("multimedia-equalizer-symbolic"))
+        self.dsp_status_badge = Gtk.Label(
+            label="Active" if self.dsp.is_running() else "Standby"
+        )
+        self.dsp_status_badge.add_css_class("status-pill")
+        self.dsp_status_badge.add_css_class("success" if self.dsp.is_running() else "dim-label")
+        self.dsp_status_badge.set_valign(Gtk.Align.CENTER)
+        self.dsp_row.add_suffix(self.dsp_status_badge)
+        self.info_group.add(self.dsp_row)
+
         self.settings_group = Adw.PreferencesGroup(title="Preferences")
         self.pref_page.add(self.settings_group)
 
@@ -1111,7 +1131,37 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
         self.notify_row.set_activatable_widget(self.notify_switch)
         self.settings_group.add(self.notify_row)
 
-        # Synchronize initial voice UI state
+        # Synchronize initial DSP bypass, EQ preset highlight, and voice UI state
+        self._updating_mode_ui = True
+        try:
+            if self._dsp_engine_enabled:
+                self.mode_dsp_btn.set_active(True)
+                self.eq_visual_group.set_opacity(1.0)
+                self.enhancements_group.set_opacity(1.0)
+            else:
+                self.mode_stereo_btn.set_active(True)
+                self.eq_visual_group.set_opacity(0.60)
+                self.enhancements_group.set_opacity(0.60)
+        finally:
+            self._updating_mode_ui = False
+
+        # Match persisted EQ curve against known presets
+        self._updating_eq_ui = True
+        try:
+            for p_idx, p_key in enumerate(self.preset_keys):
+                if list(EQ_PRESETS.get(p_key, [])) == list(self.current_eq_bands):
+                    self.eq_combo_row.set_selected(p_idx)
+                    if p_key in self._eq_preset_buttons:
+                        self._eq_preset_buttons[p_key].set_active(True)
+                    if p_key == "esports":
+                        self.eq_mode_esport_btn.set_active(True)
+                    else:
+                        self._last_standard_eq_preset = p_key
+                        self.eq_mode_standard_btn.set_active(True)
+                    break
+        finally:
+            self._updating_eq_ui = False
+
         self._sync_voice_ui()
 
     # -------------------------------------------------------------------------
@@ -1307,7 +1357,7 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
         self.eq_drawing_area.queue_draw()
 
     def _apply_custom_eq_bands(self) -> bool:
-        """Send custom dragged 10-band EQ curve to device & EasyEffects."""
+        """Send custom dragged 10-band EQ curve to device & standalone DSP engine."""
         self._custom_eq_timer = None
         if not self._dsp_engine_enabled:
             self._updating_mode_ui = True
@@ -1318,6 +1368,7 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
                 self.enhancements_group.set_opacity(1.0)
             finally:
                 self._updating_mode_ui = False
+        self.dsp.apply_state(bands=self.current_eq_bands, bypass=False)
         if self.device is not None:
             try:
                 bands_str = ",".join(str(b) for b in self.current_eq_bands)
@@ -1335,17 +1386,22 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
             self._dsp_engine_enabled = False
             self.eq_visual_group.set_opacity(0.60)
             self.enhancements_group.set_opacity(0.60)
+            self.dsp.set_bypass(True)
             if self.device is not None:
                 try:
-                    self.device.set_equalizer("flat", use_direct=True)
-                    self.device.set_bass_boost(0)
-                    self.device.set_voice_clarity(0)
+                    self.device.set_dsp_bypass(True)
                 except Exception as e:
                     print(f"[GUI] Stereo DAC bypass error: {e}", file=sys.stderr)
         else:
             self._dsp_engine_enabled = True
             self.eq_visual_group.set_opacity(1.0)
             self.enhancements_group.set_opacity(1.0)
+            self.dsp.apply_state(
+                bands=self.current_eq_bands,
+                bass_boost=int(self.bass_boost_scale.get_value()),
+                voice_clarity=int(self.voice_clarity_scale.get_value()),
+                bypass=False,
+            )
             if self.device is not None:
                 try:
                     bands_str = ",".join(str(b) for b in self.current_eq_bands)
@@ -1792,6 +1848,8 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
                     print(f"[GUI] EQ error: {e}", file=sys.stderr)
                     if self.device is not None and not self.device.is_connected():
                         self._handle_disconnect()
+            else:
+                self.dsp.apply_state(bands=self.current_eq_bands, bypass=False)
 
     def _on_bass_boost_value_changed(self, scale: Gtk.Scale) -> None:
         """Handle bass boost slider change with 250ms debounce."""
@@ -1932,12 +1990,12 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
             self.current_voice_preset = "deep"
             set_voice_preset("deep")
 
-        # Apply to EasyEffects input pipeline
+        # Apply to standalone PipeWire Voice FX pipeline
         preset_to_load = self.current_voice_preset if self.voice_enabled else "off"
         self._apply_voice_preset(preset_to_load, enabled=self.voice_enabled)
 
         # Update microphone monitoring sidetone
-        self.easyeffects.set_microphone_monitoring(self.voice_enabled and self.voice_monitor_enabled)
+        self.dsp.set_microphone_monitoring(self.voice_enabled and self.voice_monitor_enabled)
 
         self._sync_voice_ui()
         return False
@@ -1949,7 +2007,7 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
 
         self.voice_monitor_enabled = state
         set_voice_monitor_enabled(state)
-        self.easyeffects.set_microphone_monitoring(state and self.voice_enabled)
+        self.dsp.set_microphone_monitoring(state and self.voice_enabled)
         self._sync_sidetone_with_voice_fx()
         return False
 
@@ -1974,8 +2032,8 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
         self._sync_voice_ui()
 
     def _apply_voice_preset(self, preset_key: str, enabled: bool = True) -> None:
-        """Apply voice preset via EasyEffectsBridge without distracting alerts."""
-        self.easyeffects.apply_voice_preset(preset_key, enabled=enabled, sync=False)
+        """Apply voice preset via StandaloneDspEngine without distracting alerts."""
+        self.dsp.apply_voice_preset(preset_key, enabled=enabled, sync=False)
 
     def do_destroy(self) -> None:
         """Clean up hardware connection, timers, and save geometry on window close."""

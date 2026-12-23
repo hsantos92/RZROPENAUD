@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+"""Executable launcher for RZROPENAUD-IO Standalone PipeWire DSP daemon."""
+
+import sys
+from rzropenaud_io.dsp_daemon import main
+
+if __name__ == "__main__":
+    sys.exit(main())

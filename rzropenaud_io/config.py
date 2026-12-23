@@ -10,7 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -211,4 +211,72 @@ def set_window_geometry(width: int, height: int, is_maximized: bool = False) -> 
         "maximized": bool(is_maximized),
     }
     save_config(cfg)
+
+
+def get_eq_bands() -> List[int]:
+    """Retrieve persisted 10-band equalizer gains (-12 to +12 dB)."""
+    cfg = load_config()
+    bands = cfg.get("eq_bands")
+    if isinstance(bands, list) and len(bands) == 10:
+        try:
+            return [max(-12, min(12, int(round(float(x))))) for x in bands]
+        except (ValueError, TypeError):
+            pass
+    return [0] * 10
+
+
+def set_eq_bands(bands: List[int]) -> None:
+    """Persist 10-band equalizer gains."""
+    cfg = load_config()
+    normalized = [max(-12, min(12, int(round(float(x))))) for x in bands[:10]]
+    while len(normalized) < 10:
+        normalized.append(0)
+    cfg["eq_bands"] = normalized
+    save_config(cfg)
+
+
+def get_bass_boost() -> int:
+    """Retrieve persisted bass boost level (0 to 100%)."""
+    cfg = load_config()
+    try:
+        return max(0, min(100, int(cfg.get("bass_boost", 0))))
+    except (ValueError, TypeError):
+        return 0
+
+
+def set_bass_boost(level: int) -> None:
+    """Persist bass boost level (0 to 100%)."""
+    cfg = load_config()
+    cfg["bass_boost"] = max(0, min(100, int(level)))
+    save_config(cfg)
+
+
+def get_voice_clarity() -> int:
+    """Retrieve persisted voice clarity level (0 to 100%)."""
+    cfg = load_config()
+    try:
+        return max(0, min(100, int(cfg.get("voice_clarity", 0))))
+    except (ValueError, TypeError):
+        return 0
+
+
+def set_voice_clarity(level: int) -> None:
+    """Persist voice clarity level (0 to 100%)."""
+    cfg = load_config()
+    cfg["voice_clarity"] = max(0, min(100, int(level)))
+    save_config(cfg)
+
+
+def get_dsp_bypass() -> bool:
+    """Retrieve whether 24-Bit Stereo DAC direct bypass mode is enabled."""
+    cfg = load_config()
+    return bool(cfg.get("dsp_bypass", False))
+
+
+def set_dsp_bypass(bypass: bool) -> None:
+    """Persist 24-Bit Stereo DAC direct bypass state."""
+    cfg = load_config()
+    cfg["dsp_bypass"] = bool(bypass)
+    save_config(cfg)
+
 
