@@ -41,10 +41,12 @@ from rzropenaud_io.config import (
     get_bass_boost,
     get_dsp_bypass,
     get_eq_bands,
+    get_fallback_audio_devices,
     get_voice_clarity,
     get_voice_fx_enabled,
     get_voice_monitor_enabled,
     get_voice_preset,
+    set_fallback_audio_devices,
 )
 from rzropenaud_io.constants import DEVICE_NAME_SOUND_CARD
 
@@ -311,6 +313,8 @@ context.modules = [
                 node.description    = "RZROPENAUD-IO Output DSP"
                 media.class         = Audio/Sink
                 node.virtual        = true
+                priority.session    = 0
+                priority.driver     = 0
                 filter.smart        = true
                 filter.smart.name   = "{OUTPUT_FILTER_SMART_NAME}"
                 filter.smart.target = {{ alsa.card_name = "{target_card_name}" media.class = "Audio/Sink" }}
@@ -319,7 +323,6 @@ context.modules = [
                 node.name          = "{OUTPUT_FILTER_PLAYBACK_NAME}"
                 node.passive       = true
                 node.dont-fallback = true
-                node.linger        = true
             }}
         }}
     }}
@@ -378,6 +381,128 @@ def apply_bitcrush_inplace(samples: Any, bits: int, downsample: int, mix: float)
     clamped_mix = max(0.0, min(1.0, float(mix)))
     out = (1.0 - clamped_mix) * samples + clamped_mix * wet
     return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
+
+
+def is_razer_or_dsp_node(name: Optional[str]) -> bool:
+    """Return True if a PipeWire/PulseAudio node name belongs to Razer or RZROPENAUD DSP."""
+    if not name:
+        return True
+    low = name.lower()
+    return (
+        "rzropenaud" in low
+        or "razer_usb_sound_card" in low
+        or low.endswith(".monitor")
+    )
+
+
+def get_pulse_default_sink() -> Optional[str]:
+    if not shutil.which("pactl"):
+        return None
+    try:
+        out = subprocess.check_output(["pactl", "get-default-sink"], text=True, timeout=2.0).strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def get_pulse_default_source() -> Optional[str]:
+    if not shutil.which("pactl"):
+        return None
+    try:
+        out = subprocess.check_output(["pactl", "get-default-source"], text=True, timeout=2.0).strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def list_pulse_nodes(kind: str) -> List[str]:
+    """List available PulseAudio/PipeWire 'sinks' or 'sources' names."""
+    if not shutil.which("pactl"):
+        return []
+    try:
+        out = subprocess.check_output(["pactl", "list", "short", kind], text=True, timeout=2.0)
+        names: List[str] = []
+        for line in out.splitlines():
+            cols = line.split("\t")
+            if len(cols) >= 2 and cols[1].strip():
+                names.append(cols[1].strip())
+        return names
+    except Exception:
+        return []
+
+
+def pick_fallback_device(kind: str, preferred: Optional[str] = None) -> Optional[str]:
+    """Choose the best non-Razer hardware sink or source to restore on headset unplug."""
+    available = [n for n in list_pulse_nodes(kind) if not is_razer_or_dsp_node(n)]
+    if not available:
+        return None
+    if preferred and preferred in available:
+        return preferred
+    # Prefer analog/built-in audio or USB webcam mics over HDMI outputs
+    for cand in available:
+        if "analog-stereo" in cand:
+            return cand
+    return available[0]
+
+
+def restore_default_sink(preferred_sink: Optional[str] = None) -> Optional[str]:
+    """Restore default output sink to the user's previous non-Razer audio device."""
+    target = pick_fallback_device("sinks", preferred=preferred_sink)
+    if not target or not shutil.which("pactl"):
+        return None
+    try:
+        subprocess.run(
+            ["pactl", "set-default-sink", target],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        # Move any active playback streams stuck on rzropenaud_output_dsp.input onto target
+        sinks_out = subprocess.check_output(["pactl", "list", "short", "sinks"], text=True, timeout=2.0)
+        dsp_sink_id: Optional[str] = None
+        for line in sinks_out.splitlines():
+            cols = line.split("\t")
+            if len(cols) >= 2 and cols[1] == OUTPUT_FILTER_NODE_NAME:
+                dsp_sink_id = cols[0]
+                break
+        if dsp_sink_id:
+            si_out = subprocess.check_output(["pactl", "list", "short", "sink-inputs"], text=True, timeout=2.0)
+            for line in si_out.splitlines():
+                cols = line.split("\t")
+                if len(cols) >= 2 and cols[1] == dsp_sink_id:
+                    subprocess.run(
+                        ["pactl", "move-sink-input", cols[0], target],
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2.0,
+                    )
+        logger.info("Restored default output sink to %s", target)
+        return target
+    except Exception as e:
+        logger.debug("Could not restore default sink: %s", e)
+        return None
+
+
+def restore_default_source(preferred_source: Optional[str] = None) -> Optional[str]:
+    """Restore default microphone source to the user's previous non-Razer input device."""
+    target = pick_fallback_device("sources", preferred=preferred_source)
+    if not target or not shutil.which("pactl"):
+        return None
+    try:
+        subprocess.run(
+            ["pactl", "set-default-source", target],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        logger.info("Restored default input source to %s", target)
+        return target
+    except Exception as e:
+        logger.debug("Could not restore default source: %s", e)
+        return None
 
 
 def find_razer_pipewire_nodes() -> Tuple[Optional[str], Optional[str]]:
@@ -443,11 +568,22 @@ class OutputDspController:
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
-    def start(self) -> bool:
-        """Write PipeWire filter-chain config and launch native PipeWire filter client."""
+    def start(self, require_headset: bool = True) -> bool:
+        """Write PipeWire filter-chain config and launch native PipeWire filter client.
+
+        When `require_headset=True`, only launches the smart filter while the Razer
+        USB Sound Card is physically present so GNOME Sound Output never shows an
+        orphaned `RZROPENAUD-IO Output DSP` sink when unplugged.
+        """
         if not shutil.which("pipewire"):
             logger.warning("pipewire binary not found; output DSP disabled.")
             return False
+
+        if require_headset:
+            razer_sink, _ = find_razer_pipewire_nodes()
+            if not razer_sink:
+                logger.debug("Razer headset not connected; keeping output DSP stopped.")
+                return False
 
         with self._lock:
             if self.is_running():
@@ -981,13 +1117,23 @@ class VoiceFxController:
         logger.info("Voice FX worker started (pid=%d, preset=%s, monitor=%s)", proc.pid, self.preset, self.monitor_enabled)
         return True
 
-    def _stop_worker_locked(self) -> None:
+    def _stop_worker_locked(self, fallback_source: Optional[str] = None) -> None:
         proc = self._proc
         self._proc = None
 
         # Restore default source BEFORE tearing down virtual mic so apps transition smoothly
         _, razer_source = find_razer_pipewire_nodes()
-        restore_target = razer_source or self._saved_default_source
+        if razer_source:
+            restore_target = razer_source
+        else:
+            # Headset unplugged -> restore last known non-Razer mic (or pick best available)
+            pref = fallback_source or (
+                self._saved_default_source
+                if not is_razer_or_dsp_node(self._saved_default_source)
+                else None
+            )
+            restore_target = pick_fallback_device("sources", preferred=pref)
+
         if restore_target and restore_target != VOICEFX_SOURCE_NODE_NAME:
             self._route_default_source(restore_target, move_from=VOICEFX_SOURCE_NODE_NAME)
 
@@ -1094,23 +1240,23 @@ class VoiceFxController:
                 self._send_worker_cmd_locked({"cmd": "monitor", "enabled": self.monitor_enabled})
         return True
 
-    def check_health(self) -> None:
+    def check_health(self, fallback_source: Optional[str] = None) -> None:
         """Watch for worker exit or USB headset unplug so virtual mic never lingers."""
         with self._lock:
             if self._proc is None:
                 return
             if self._proc.poll() is not None:
                 logger.info("Voice FX worker exited; restoring hardware mic.")
-                self._stop_worker_locked()
+                self._stop_worker_locked(fallback_source=fallback_source)
                 return
             _, razer_source = find_razer_pipewire_nodes()
             if razer_source is None:
                 logger.info("Razer USB Sound Card unplugged; stopping Voice FX worker.")
-                self._stop_worker_locked()
+                self._stop_worker_locked(fallback_source=fallback_source)
 
-    def stop(self) -> None:
+    def stop(self, fallback_source: Optional[str] = None) -> None:
         with self._lock:
-            self._stop_worker_locked()
+            self._stop_worker_locked(fallback_source=fallback_source)
 
 
 class RzrDspDaemon:
@@ -1124,6 +1270,67 @@ class RzrDspDaemon:
         self._stop_event = threading.Event()
         self._server_sock: Optional[socket.socket] = None
         self._lock_fp: Optional[Any] = None
+        fb_sink, fb_source = get_fallback_audio_devices()
+        self._fallback_sink: Optional[str] = fb_sink
+        self._fallback_source: Optional[str] = fb_source
+        self._headset_was_connected: bool = False
+
+    def _record_non_razer_defaults(self) -> None:
+        """Remember the user's preferred non-Razer sink & source whenever active."""
+        cur_sink = get_pulse_default_sink()
+        cur_src = get_pulse_default_source()
+        new_sink: Optional[str] = None
+        new_src: Optional[str] = None
+
+        if cur_sink and not is_razer_or_dsp_node(cur_sink):
+            self._fallback_sink = cur_sink
+            new_sink = cur_sink
+        if cur_src and not is_razer_or_dsp_node(cur_src):
+            self._fallback_source = cur_src
+            new_src = cur_src
+
+        if new_sink or new_src:
+            set_fallback_audio_devices(sink=new_sink, source=new_src)
+
+    def _reconcile_hotplug_state(self) -> None:
+        """Tie Output DSP & Voice FX lifecycle tightly to Razer headset presence.
+
+        - Connected: ensure Output DSP Smart Filter is running.
+        - Disconnected: tear down Output DSP & Voice FX immediately and restore the
+          user's previous non-Razer output sink and microphone source.
+        """
+        self._record_non_razer_defaults()
+        razer_sink, razer_source = find_razer_pipewire_nodes()
+        headset_present = razer_sink is not None or razer_source is not None
+
+        if headset_present:
+            self._headset_was_connected = True
+            if razer_sink is not None and not self.output_dsp.is_running():
+                logger.info("Razer USB Sound Card connected; starting Output DSP Smart Filter.")
+                self.output_dsp.start(require_headset=False)
+            self.voice_fx.check_health(fallback_source=self._fallback_source)
+        else:
+            just_unplugged = self._headset_was_connected
+            self._headset_was_connected = False
+
+            was_output_running = self.output_dsp.is_running()
+            was_voice_active = self.voice_fx.is_active()
+
+            if was_voice_active:
+                logger.info("Razer headset unplugged; stopping Voice FX and restoring previous mic.")
+                self.voice_fx.stop(fallback_source=self._fallback_source)
+
+            if was_output_running:
+                logger.info("Razer headset unplugged; stopping Output DSP Smart Filter.")
+                self.output_dsp.stop()
+
+            # Ensure neither default sink nor default source stays stranded on a DSP/Razer node
+            cur_sink = get_pulse_default_sink()
+            cur_src = get_pulse_default_source()
+            if just_unplugged or was_output_running or is_razer_or_dsp_node(cur_sink):
+                restore_default_sink(preferred_sink=self._fallback_sink)
+            if just_unplugged or was_voice_active or is_razer_or_dsp_node(cur_src):
+                restore_default_source(preferred_source=self._fallback_source)
 
     def handle_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
         """Dispatch a single JSON RPC command."""
@@ -1204,12 +1411,10 @@ class RzrDspDaemon:
                 pass
 
     def _watchdog_loop(self) -> None:
-        """Keep output filter-chain healthy and tear down Voice FX on USB unplug."""
-        while not self._stop_event.wait(1.5):
+        """Continuously reconcile Output DSP & Voice FX with physical headset hotplug."""
+        while not self._stop_event.wait(0.8):
             try:
-                if not self.output_dsp.is_running():
-                    self.output_dsp.start()
-                self.voice_fx.check_health()
+                self._reconcile_hotplug_state()
             except Exception as e:
                 logger.debug("Watchdog loop error: %s", e)
 
@@ -1235,14 +1440,24 @@ class RzrDspDaemon:
             except OSError:
                 pass
 
-        # Start Output Smart Filter immediately
-        self.output_dsp.start()
-
-        # Restore persisted Voice FX state if user had it enabled
-        if get_voice_fx_enabled():
-            saved_preset = get_voice_preset()
-            if saved_preset not in ("off", "normal"):
-                self.voice_fx.apply(saved_preset, enabled=True)
+        # Record current non-Razer defaults and start Output Smart Filter ONLY if headset is connected
+        self._record_non_razer_defaults()
+        razer_sink, razer_source = find_razer_pipewire_nodes()
+        if razer_sink is not None or razer_source is not None:
+            self._headset_was_connected = True
+            if razer_sink is not None:
+                self.output_dsp.start(require_headset=False)
+            # Restore persisted Voice FX state if user had it enabled
+            if get_voice_fx_enabled():
+                saved_preset = get_voice_preset()
+                if saved_preset not in ("off", "normal"):
+                    self.voice_fx.apply(saved_preset, enabled=True)
+        else:
+            # Make sure no stale DSP node is left as default on boot while unplugged
+            if is_razer_or_dsp_node(get_pulse_default_sink()):
+                restore_default_sink(preferred_sink=self._fallback_sink)
+            if is_razer_or_dsp_node(get_pulse_default_source()):
+                restore_default_source(preferred_source=self._fallback_source)
 
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(str(self.socket_path))

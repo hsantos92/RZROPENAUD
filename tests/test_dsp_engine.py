@@ -53,6 +53,8 @@ class TestStandaloneDsp(unittest.TestCase):
             bypass=False,
         )
         self.assertIn("libpipewire-module-filter-chain", cfg)
+        self.assertIn("priority.session    = 0", cfg)
+        self.assertIn("priority.driver     = 0", cfg)
         self.assertIn("filter.smart        = true", cfg)
         self.assertIn('alsa.card_name = "Razer USB Sound Card"', cfg)
         self.assertIn(OUTPUT_FILTER_NODE_NAME, cfg)
@@ -135,7 +137,10 @@ class TestStandaloneDsp(unittest.TestCase):
         daemon = RzrDspDaemon(socket_path=sock_path)
 
         # Mock PipeWire and GStreamer hardware layers so test runs fully isolated
-        with patch.object(daemon.output_dsp, "start", return_value=True), \
+        with patch("rzropenaud_io.dsp_daemon.find_razer_pipewire_nodes", return_value=("alsa_output.usb-Razer", "alsa_input.usb-Razer")), \
+             patch("rzropenaud_io.dsp_daemon.get_pulse_default_sink", return_value="alsa_output.pci-0000_00_1f.3.analog-stereo"), \
+             patch("rzropenaud_io.dsp_daemon.get_pulse_default_source", return_value="alsa_input.usb-046d_Logitech_BRIO.analog-stereo"), \
+             patch.object(daemon.output_dsp, "start", return_value=True), \
              patch.object(daemon.output_dsp, "stop"), \
              patch.object(daemon.output_dsp, "is_running", return_value=True), \
              patch.object(daemon.output_dsp, "apply", return_value=True) as mock_out_apply, \
@@ -189,6 +194,38 @@ class TestStandaloneDsp(unittest.TestCase):
                 daemon._send_shutdown = True
                 daemon.shutdown()
                 srv_thread.join(timeout=2.0)
+
+    def test_hotplug_unplug_stops_dsp_and_restores_previous_sink_and_mic(self):
+        """When Razer headset unplugs, Output DSP & Voice FX stop and prior audio devices restore."""
+        sock_path = Path(self.test_dir) / "hotplug-dsp.sock"
+        daemon = RzrDspDaemon(socket_path=sock_path)
+        daemon._fallback_sink = "alsa_output.pci-0000_00_1f.3.analog-stereo"
+        daemon._fallback_source = "alsa_input.usb-046d_Logitech_BRIO_EA204163-03.analog-stereo"
+        daemon._headset_was_connected = True
+
+        with patch("rzropenaud_io.dsp_daemon.find_razer_pipewire_nodes", return_value=(None, None)), \
+             patch("rzropenaud_io.dsp_daemon.get_pulse_default_sink", return_value=OUTPUT_FILTER_NODE_NAME), \
+             patch("rzropenaud_io.dsp_daemon.get_pulse_default_source", return_value="rzropenaud_voicefx_mic"), \
+             patch.object(daemon.output_dsp, "is_running", return_value=True), \
+             patch.object(daemon.output_dsp, "stop") as mock_out_stop, \
+             patch.object(daemon.voice_fx, "is_active", return_value=True), \
+             patch.object(daemon.voice_fx, "stop") as mock_vfx_stop, \
+             patch("rzropenaud_io.dsp_daemon.restore_default_sink") as mock_rest_sink, \
+             patch("rzropenaud_io.dsp_daemon.restore_default_source") as mock_rest_src:
+
+            daemon._reconcile_hotplug_state()
+
+            mock_out_stop.assert_called_once()
+            mock_vfx_stop.assert_called_once_with(
+                fallback_source="alsa_input.usb-046d_Logitech_BRIO_EA204163-03.analog-stereo"
+            )
+            mock_rest_sink.assert_called_once_with(
+                preferred_sink="alsa_output.pci-0000_00_1f.3.analog-stereo"
+            )
+            mock_rest_src.assert_called_once_with(
+                preferred_source="alsa_input.usb-046d_Logitech_BRIO_EA204163-03.analog-stereo"
+            )
+            self.assertFalse(daemon._headset_was_connected)
 
 
 if __name__ == "__main__":

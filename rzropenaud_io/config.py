@@ -280,6 +280,34 @@ def set_dsp_bypass(bypass: bool) -> None:
     save_config(cfg)
 
 
+def get_fallback_audio_devices() -> Tuple[Optional[str], Optional[str]]:
+    """Retrieve the last known non-Razer default output sink and input source."""
+    cfg = load_config()
+    sink = cfg.get("fallback_sink")
+    source = cfg.get("fallback_source")
+    return (
+        sink.strip() if isinstance(sink, str) and sink.strip() else None,
+        source.strip() if isinstance(source, str) and source.strip() else None,
+    )
+
+
+def set_fallback_audio_devices(
+    sink: Optional[str] = None,
+    source: Optional[str] = None,
+) -> None:
+    """Persist the last known non-Razer default output sink and/or input source."""
+    cfg = load_config()
+    changed = False
+    if sink is not None and sink.strip() and cfg.get("fallback_sink") != sink.strip():
+        cfg["fallback_sink"] = sink.strip()
+        changed = True
+    if source is not None and source.strip() and cfg.get("fallback_source") != source.strip():
+        cfg["fallback_source"] = source.strip()
+        changed = True
+    if changed:
+        save_config(cfg)
+
+
 DEFAULT_PROFILE_NAME = "DEFAULT"
 
 
