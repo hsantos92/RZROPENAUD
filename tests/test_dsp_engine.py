@@ -15,6 +15,7 @@ from rzropenaud_io.dsp_daemon import (
     EQ_FREQUENCIES,
     OUTPUT_FILTER_NODE_NAME,
     VOICE_FX_DSP_PROFILES,
+    MetallicRobotEffect,
     RubberBandLiveShifter,
     RzrDspDaemon,
     apply_bitcrush_inplace,
@@ -115,6 +116,14 @@ class TestStandaloneDsp(unittest.TestCase):
         self.assertEqual(crushed.dtype, np.float32)
         self.assertLessEqual(float(np.max(np.abs(crushed))), 1.0)
         self.assertFalse(np.allclose(crushed, sine))
+
+        # MetallicRobotEffect (clean ring mod + 8ms comb resonator, zero static)
+        robot = MetallicRobotEffect(sample_rate=48000)
+        robot.set_params(ring_hz=68.0, ring_mix=0.35, comb_mix=0.32)
+        rob_out = robot.process(sine)
+        self.assertEqual(rob_out.shape, sine.shape)
+        self.assertLessEqual(float(np.max(np.abs(rob_out))), 1.0)
+        self.assertFalse(np.allclose(rob_out, sine))
 
         # RubberBandLiveShifter (1:1 synchronous pitch + independent formant shifting)
         shifter = RubberBandLiveShifter(sample_rate=48000)

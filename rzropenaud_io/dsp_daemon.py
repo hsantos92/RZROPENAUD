@@ -149,17 +149,20 @@ VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
         "makeup_db": 2.0,
     },
     "female": {
-        "semitones": 4.6,
-        "formant_scale": 1.16,
+        "semitones": 3.4,
+        "formant_scale": 1.11,
         "tempo": 1.0,
         "gate_db": -50.0,
         "gate_ratio": 1.6,
-        "highpass_hz": 120.0,
+        "highpass_hz": 95.0,
         "lowpass_hz": 18000.0,
         "crush_bits": 0,
         "crush_downsample": 1,
         "crush_mix": 0.0,
-        "eq_bands": [-5.0, -4.0, -2.5, -1.0, 0.5, 1.0, 2.0, 2.0, 2.5, 1.5],
+        "robot_ring_hz": 0.0,
+        "robot_ring_mix": 0.0,
+        "robot_comb_mix": 0.0,
+        "eq_bands": [-3.0, -2.5, -1.5, 0.0, 1.0, 1.5, 2.0, 1.5, 1.5, 0.5],
         "reverb_level": 0.0,
         "reverb_room": 0.2,
         "reverb_damp": 0.5,
@@ -178,6 +181,9 @@ VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
         "crush_bits": 0,
         "crush_downsample": 1,
         "crush_mix": 0.0,
+        "robot_ring_hz": 0.0,
+        "robot_ring_mix": 0.0,
+        "robot_comb_mix": 0.0,
         "eq_bands": [-8.0, -6.0, -4.0, -1.5, 0.5, 1.5, 2.5, 2.5, 2.0, 0.5],
         "reverb_level": 0.0,
         "reverb_room": 0.2,
@@ -187,42 +193,48 @@ VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
         "makeup_db": 1.8,
     },
     "robotic": {
-        "semitones": -1.5,
+        "semitones": -1.2,
         "formant_scale": 0.94,
         "tempo": 1.0,
-        "gate_db": -46.0,
-        "gate_ratio": 2.0,
+        "gate_db": -48.0,
+        "gate_ratio": 1.8,
         "highpass_hz": 120.0,
         "lowpass_hz": 12000.0,
-        "crush_bits": 6,
-        "crush_downsample": 4,
-        "crush_mix": 0.58,
-        "eq_bands": [-4.0, 0.0, 3.0, -3.0, 4.0, -2.0, 4.0, -3.0, 3.0, -4.0],
-        "reverb_level": 0.08,
-        "reverb_room": 0.25,
-        "reverb_damp": 0.7,
-        "comp_db": -16.0,
-        "comp_ratio": 0.35,
-        "makeup_db": 2.0,
-    },
-    "monster": {
-        "semitones": -7.2,
-        "formant_scale": 0.74,
-        "tempo": 1.0,
-        "gate_db": -46.0,
-        "gate_ratio": 2.0,
-        "highpass_hz": 35.0,
-        "lowpass_hz": 10000.0,
         "crush_bits": 0,
         "crush_downsample": 1,
         "crush_mix": 0.0,
-        "eq_bands": [4.0, 6.0, 4.0, 2.0, -1.0, 0.0, -2.0, -4.0, -6.0, -8.0],
-        "reverb_level": 0.28,
-        "reverb_room": 0.78,
-        "reverb_damp": 0.55,
-        "comp_db": -14.0,
-        "comp_ratio": 0.35,
-        "makeup_db": 3.0,
+        "robot_ring_hz": 68.0,
+        "robot_ring_mix": 0.35,
+        "robot_comb_mix": 0.32,
+        "eq_bands": [-3.0, -1.0, 1.5, -2.0, 2.5, 1.5, 3.0, 1.0, -1.0, -3.0],
+        "reverb_level": 0.06,
+        "reverb_room": 0.22,
+        "reverb_damp": 0.75,
+        "comp_db": -16.0,
+        "comp_ratio": 0.40,
+        "makeup_db": 2.2,
+    },
+    "monster": {
+        "semitones": -5.0,
+        "formant_scale": 0.80,
+        "tempo": 1.0,
+        "gate_db": -48.0,
+        "gate_ratio": 1.8,
+        "highpass_hz": 45.0,
+        "lowpass_hz": 13000.0,
+        "crush_bits": 0,
+        "crush_downsample": 1,
+        "crush_mix": 0.0,
+        "robot_ring_hz": 0.0,
+        "robot_ring_mix": 0.0,
+        "robot_comb_mix": 0.0,
+        "eq_bands": [2.5, 4.0, 3.0, 0.5, -1.0, 1.0, 3.0, 2.5, 1.0, -1.0],
+        "reverb_level": 0.14,
+        "reverb_room": 0.48,
+        "reverb_damp": 0.72,
+        "comp_db": -15.0,
+        "comp_ratio": 0.38,
+        "makeup_db": 2.5,
     },
     "radio": {
         "semitones": 0.0,
@@ -850,10 +862,60 @@ class RubberBandLiveShifter:
                 self._state = None
 
 
+class MetallicRobotEffect:
+    """Clean, static-free sci-fi robot effect using phase-continuous ring modulation + 8ms comb resonator."""
+
+    def __init__(self, sample_rate: int = 48000, delay_ms: float = 8.0) -> None:
+        self.sample_rate = sample_rate
+        self.delay_samples = max(64, int(sample_rate * (delay_ms / 1000.0)))
+        self._phase: float = 0.0
+        self._comb_buf: Any = None
+        self.ring_hz: float = 0.0
+        self.ring_mix: float = 0.0
+        self.comb_mix: float = 0.0
+
+    def set_params(self, ring_hz: float, ring_mix: float, comb_mix: float) -> None:
+        self.ring_hz = max(0.0, float(ring_hz))
+        self.ring_mix = max(0.0, min(1.0, float(ring_mix)))
+        self.comb_mix = max(0.0, min(0.8, float(comb_mix)))
+
+    def process(self, samples: Any) -> Any:
+        if self.ring_mix <= 0.0 and self.comb_mix <= 0.0:
+            return samples
+
+        import numpy as np
+
+        n = int(samples.size)
+        if n == 0:
+            return samples
+
+        out = samples.astype(np.float32, copy=True)
+
+        # 1. Clean phase-continuous sine ring modulation (classic sci-fi metallic voice)
+        if self.ring_mix > 0.0 and self.ring_hz > 0.0:
+            step = (2.0 * np.pi * self.ring_hz) / float(self.sample_rate)
+            phases = self._phase + step * np.arange(n, dtype=np.float64)
+            self._phase = float((self._phase + step * n) % (2.0 * np.pi))
+            carrier = np.sin(phases).astype(np.float32)
+            out = (1.0 - self.ring_mix) * out + self.ring_mix * (out * carrier * 1.35)
+
+        # 2. Short 8ms metallic tube comb resonator (zero static, clean hollow resonance)
+        if self.comb_mix > 0.0:
+            if self._comb_buf is None:
+                self._comb_buf = np.zeros(self.delay_samples, dtype=np.float32)
+            d = self.delay_samples
+            combined = np.concatenate((self._comb_buf, out))
+            delayed = combined[:n]
+            out = (1.0 - self.comb_mix * 0.4) * out + self.comb_mix * delayed
+            self._comb_buf = combined[-d:].copy()
+
+        return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
+
+
 class VoiceFxWorker:
     """In-process GStreamer + Rubber Band Live Voice FX runner (executes inside worker subprocess).
 
-    Uses a clean 2-stage appsink -> RubberBandLiveShifter/Bitcrusher -> appsrc bridge
+    Uses a clean 2-stage appsink -> RubberBandLiveShifter/MetallicRobot/Bitcrusher -> appsrc bridge
     with fixed 512-sample (10.67 ms) frames and non-leaky queues:
       - Zero read-only buffer warnings
       - Zero dropped syllables ("missing voice packages") when speaking fast
@@ -872,10 +934,11 @@ class VoiceFxWorker:
         self._elements: Dict[str, Any] = {}
         self._crush_params: Dict[str, Any] = {"bits": 0, "downsample": 1, "mix": 0.0}
         self._rb_shifter: RubberBandLiveShifter = RubberBandLiveShifter(sample_rate=48000)
+        self._robot_fx: MetallicRobotEffect = MetallicRobotEffect(sample_rate=48000)
         self._Gst: Any = None
 
     def _on_new_sample(self, sink: Any) -> Any:
-        """Pull each fixed 512-sample frame, apply Rubber Band + Bitcrusher, push to output pipeline."""
+        """Pull each fixed 512-sample frame, apply Rubber Band + Robot/Bitcrusher, push to output pipeline."""
         Gst = self._Gst
         sample = sink.emit("pull-sample")
         if sample is None:
@@ -897,6 +960,7 @@ class VoiceFxWorker:
             if arr.size > 0:
                 if self._rb_shifter.available:
                     out = self._rb_shifter.process_inplace(out)
+                out = self._robot_fx.process(out)
                 params = self._crush_params
                 if params["mix"] > 0.0 and params["bits"] > 0:
                     out = apply_bitcrush_inplace(
@@ -954,6 +1018,11 @@ class VoiceFxWorker:
             "downsample": int(profile["crush_downsample"]),
             "mix": float(profile["crush_mix"]),
         }
+        self._robot_fx.set_params(
+            ring_hz=float(profile.get("robot_ring_hz", 0.0)),
+            ring_mix=float(profile.get("robot_ring_mix", 0.0)),
+            comb_mix=float(profile.get("robot_comb_mix", 0.0)),
+        )
 
         eq = els.get("eq")
         if eq is not None:
