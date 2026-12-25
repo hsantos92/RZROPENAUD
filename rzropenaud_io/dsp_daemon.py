@@ -102,11 +102,15 @@ def semitones_to_pitch_factor(semitones: float) -> float:
 
 
 # DSP parameter profiles for each voice changer preset
+# Note: In GStreamer audiodynamic:
+#   - mode=expander (noise gate): ratio > 1.0 attenuates quiet signals below threshold
+#   - mode=compressor: ratio < 1.0 compresses loud signals above threshold (e.g. 0.33 ~= 3:1)
 VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
     "off": {
         "semitones": 0.0,
         "tempo": 1.0,
         "gate_db": -60.0,
+        "gate_ratio": 1.0,
         "highpass_hz": 20.0,
         "lowpass_hz": 22000.0,
         "crush_bits": 0,
@@ -123,7 +127,8 @@ VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
     "deep": {
         "semitones": -3.8,
         "tempo": 1.0,
-        "gate_db": -36.0,
+        "gate_db": -42.0,
+        "gate_ratio": 2.8,
         "highpass_hz": 55.0,
         "lowpass_hz": 16000.0,
         "crush_bits": 0,
@@ -134,13 +139,14 @@ VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
         "reverb_room": 0.2,
         "reverb_damp": 0.5,
         "comp_db": -16.0,
-        "comp_ratio": 3.5,
-        "makeup_db": 2.0,
+        "comp_ratio": 0.32,
+        "makeup_db": 2.5,
     },
     "female": {
         "semitones": 3.8,
         "tempo": 1.0,
-        "gate_db": -36.0,
+        "gate_db": -42.0,
+        "gate_ratio": 2.8,
         "highpass_hz": 110.0,
         "lowpass_hz": 18000.0,
         "crush_bits": 0,
@@ -151,13 +157,14 @@ VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
         "reverb_room": 0.2,
         "reverb_damp": 0.5,
         "comp_db": -18.0,
-        "comp_ratio": 3.0,
-        "makeup_db": 1.5,
+        "comp_ratio": 0.35,
+        "makeup_db": 2.0,
     },
     "child": {
         "semitones": 6.8,
         "tempo": 1.0,
-        "gate_db": -34.0,
+        "gate_db": -40.0,
+        "gate_ratio": 2.8,
         "highpass_hz": 140.0,
         "lowpass_hz": 18000.0,
         "crush_bits": 0,
@@ -168,13 +175,14 @@ VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
         "reverb_room": 0.2,
         "reverb_damp": 0.5,
         "comp_db": -17.0,
-        "comp_ratio": 3.0,
-        "makeup_db": 1.5,
+        "comp_ratio": 0.35,
+        "makeup_db": 2.0,
     },
     "robotic": {
         "semitones": -1.5,
         "tempo": 1.0,
-        "gate_db": -34.0,
+        "gate_db": -40.0,
+        "gate_ratio": 3.0,
         "highpass_hz": 120.0,
         "lowpass_hz": 12000.0,
         "crush_bits": 6,
@@ -185,13 +193,14 @@ VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
         "reverb_room": 0.25,
         "reverb_damp": 0.7,
         "comp_db": -16.0,
-        "comp_ratio": 4.0,
-        "makeup_db": 2.0,
+        "comp_ratio": 0.28,
+        "makeup_db": 2.5,
     },
     "monster": {
         "semitones": -7.5,
         "tempo": 1.0,
-        "gate_db": -34.0,
+        "gate_db": -40.0,
+        "gate_ratio": 3.0,
         "highpass_hz": 35.0,
         "lowpass_hz": 10000.0,
         "crush_bits": 0,
@@ -202,13 +211,14 @@ VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
         "reverb_room": 0.78,
         "reverb_damp": 0.55,
         "comp_db": -14.0,
-        "comp_ratio": 4.0,
-        "makeup_db": 3.0,
+        "comp_ratio": 0.28,
+        "makeup_db": 3.5,
     },
     "radio": {
         "semitones": 0.0,
         "tempo": 1.0,
-        "gate_db": -34.0,
+        "gate_db": -40.0,
+        "gate_ratio": 3.0,
         "highpass_hz": 450.0,
         "lowpass_hz": 3400.0,
         "crush_bits": 9,
@@ -219,8 +229,8 @@ VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
         "reverb_room": 0.15,
         "reverb_damp": 0.8,
         "comp_db": -20.0,
-        "comp_ratio": 6.0,
-        "makeup_db": 4.0,
+        "comp_ratio": 0.20,
+        "makeup_db": 4.5,
     },
 }
 
@@ -620,10 +630,10 @@ class VoiceFxWorker:
 
         gate = els.get("gate")
         if gate is not None:
-            gate.set_property("mode", 1)  # expander
+            gate.set_property("mode", 1)  # expander (noise gate)
             gate.set_property("characteristics", 1)  # soft-knee
             gate.set_property("threshold", min(1.0, max(0.0001, db_to_linear(profile["gate_db"]))))
-            gate.set_property("ratio", 0.12 if preset_key != "off" else 1.0)
+            gate.set_property("ratio", float(profile.get("gate_ratio", 2.8 if preset_key != "off" else 1.0)))
 
         pitch = els.get("pitch")
         if pitch is not None:
@@ -684,7 +694,7 @@ class VoiceFxWorker:
 
         pipeline = Gst.Pipeline.new("rzropenaud-voicefx")
 
-        src = Gst.ElementFactory.make("pipewiresrc", "src")
+        src = Gst.ElementFactory.make("pulsesrc", "src")
         conv_in = Gst.ElementFactory.make("audioconvert", "conv_in")
         resamp_in = Gst.ElementFactory.make("audioresample", "resamp_in")
         caps_in = Gst.ElementFactory.make("capsfilter", "caps_in")
@@ -701,12 +711,12 @@ class VoiceFxWorker:
 
         q_mic = Gst.ElementFactory.make("queue", "q_mic")
         conv_mic = Gst.ElementFactory.make("audioconvert", "conv_mic")
-        sink_mic = Gst.ElementFactory.make("pipewiresink", "sink_mic")
+        sink_mic = Gst.ElementFactory.make("pulsesink", "sink_mic")
 
         q_mon = Gst.ElementFactory.make("queue", "q_mon")
         mon_vol = Gst.ElementFactory.make("volume", "mon_vol")
         conv_mon = Gst.ElementFactory.make("audioconvert", "conv_mon")
-        sink_mon = Gst.ElementFactory.make("pipewiresink", "sink_mon")
+        sink_mon = Gst.ElementFactory.make("pulsesink", "sink_mon")
 
         required = [
             src, conv_in, resamp_in, caps_in, gate, pitch, hpf, lpf,
@@ -716,16 +726,12 @@ class VoiceFxWorker:
         if any(el is None for el in required):
             return False
 
-        src_props = Gst.Structure.new_empty("props")
-        src_props.set_value("node.name", "rzropenaud_voicefx.capture")
-        src_props.set_value("node.description", "RZROPENAUD-IO Voice FX Capture")
-        src_props.set_value("node.dont-fallback", True)
-        src_props.set_value("node.latency", "256/48000")
-        src.set_property("target-object", self.razer_source)
-        src.set_property("stream-properties", src_props)
+        # Capture from Razer hardware mic via PipeWire's PulseAudio bridge (low-latency, deadlock-free)
+        src.set_property("device", self.razer_source)
         src.set_property("client-name", "rzropenaud-dsp")
+        src.set_property("buffer-time", 20000)
+        src.set_property("latency-time", 10000)
         src.set_property("do-timestamp", True)
-        src.set_property("on-disconnect", 1)
 
         caps_in.set_property(
             "caps",
@@ -747,27 +753,22 @@ class VoiceFxWorker:
             q.set_property("max-size-bytes", 0)
             q.set_property("max-size-time", 0)
 
-        mic_props = Gst.Structure.new_empty("props")
-        mic_props.set_value("node.name", VOICEFX_SOURCE_NODE_NAME)
-        mic_props.set_value("node.description", VOICEFX_SOURCE_DESCRIPTION)
-        mic_props.set_value("media.class", "Audio/Source")
-        mic_props.set_value("device.icon-name", "audio-input-microphone")
-        sink_mic.set_property("mode", 2)
-        sink_mic.set_property("stream-properties", mic_props)
+        # Branch 1: Feed processed voice audio into the virtual Audio/Source microphone
+        sink_mic.set_property("device", VOICEFX_SOURCE_NODE_NAME)
         sink_mic.set_property("client-name", "rzropenaud-dsp")
+        sink_mic.set_property("buffer-time", 20000)
+        sink_mic.set_property("latency-time", 10000)
         sink_mic.set_property("sync", False)
         sink_mic.set_property("async", False)
 
+        # Branch 2: Low-latency Voice FX Sidetone monitor directly into Razer headset
         mon_vol.set_property("mute", not self.monitor_enabled)
         mon_vol.set_property("volume", 1.0)
-        mon_props = Gst.Structure.new_empty("props")
-        mon_props.set_value("node.name", "rzropenaud_voicefx.monitor")
-        mon_props.set_value("node.description", "RZROPENAUD-IO Voice FX Sidetone")
-        mon_props.set_value("node.dont-fallback", True)
         if self.razer_sink:
-            sink_mon.set_property("target-object", self.razer_sink)
-        sink_mon.set_property("stream-properties", mon_props)
+            sink_mon.set_property("device", self.razer_sink)
         sink_mon.set_property("client-name", "rzropenaud-dsp")
+        sink_mon.set_property("buffer-time", 20000)
+        sink_mon.set_property("latency-time", 10000)
         sink_mon.set_property("sync", False)
         sink_mon.set_property("async", False)
 
@@ -825,7 +826,11 @@ class VoiceFxWorker:
                     break
             except Exception:
                 continue
-        # Exit immediately so PipeWire closes the client fd and drops the virtual mic cleanly
+        if self._pipeline is not None:
+            try:
+                self._pipeline.set_state(self._Gst.State.NULL)
+            except Exception:
+                pass
         os._exit(0)
 
 
@@ -834,7 +839,7 @@ class VoiceFxController:
 
     Running GStreamer in a dedicated child process keeps idle daemon memory minimal
     (~15 MB when Voice FX is Off) and guarantees instant (<100ms) virtual microphone
-    teardown with zero PipeWire pad-lock hangs on disable or USB unplug.
+    teardown on disable or USB unplug.
     """
 
     def __init__(self) -> None:
@@ -843,6 +848,7 @@ class VoiceFxController:
         self.preset: str = get_voice_preset()
         self.monitor_enabled: bool = get_voice_monitor_enabled()
         self._proc: Optional[subprocess.Popen[str]] = None
+        self._null_sink_module_id: Optional[str] = None
         self._saved_default_source: Optional[str] = None
 
     def is_active(self) -> bool:
@@ -859,6 +865,66 @@ class VoiceFxController:
             logger.debug("Voice FX worker stdin error: %s", e)
             return False
 
+    def _cleanup_stale_virtual_mic(self) -> None:
+        """Unload any leftover rzropenaud_voicefx_mic null-sink module."""
+        if not shutil.which("pactl"):
+            return
+        try:
+            out = subprocess.check_output(["pactl", "list", "short", "modules"], text=True, timeout=2.0)
+            for line in out.splitlines():
+                if VOICEFX_SOURCE_NODE_NAME in line:
+                    mod_id = line.split("\t")[0].strip()
+                    if mod_id:
+                        subprocess.run(
+                            ["pactl", "unload-module", mod_id],
+                            check=False,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=2.0,
+                        )
+        except Exception:
+            pass
+
+    def _create_virtual_mic_locked(self) -> bool:
+        """Create a PipeWire Audio/Duplex virtual mic node (low sink priority, feeds Audio/Source)."""
+        if not shutil.which("pactl"):
+            return False
+        self._cleanup_stale_virtual_mic()
+        desc = VOICEFX_SOURCE_DESCRIPTION.replace(" ", "_")
+        try:
+            mod_id = subprocess.check_output(
+                [
+                    "pactl",
+                    "load-module",
+                    "module-null-sink",
+                    "media.class=Audio/Duplex",
+                    f"sink_name={VOICEFX_SOURCE_NODE_NAME}",
+                    "channel_map=mono",
+                    f'sink_properties=device.description="{desc}" priority.session=0',
+                ],
+                text=True,
+                timeout=3.0,
+            ).strip()
+            if mod_id:
+                self._null_sink_module_id = mod_id
+                return True
+        except Exception as e:
+            logger.error("Failed to create virtual Voice FX mic: %s", e)
+        return False
+
+    def _destroy_virtual_mic_locked(self) -> None:
+        mod_id = self._null_sink_module_id
+        self._null_sink_module_id = None
+        if mod_id and shutil.which("pactl"):
+            subprocess.run(
+                ["pactl", "unload-module", mod_id],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+        self._cleanup_stale_virtual_mic()
+
     def _start_worker_locked(self) -> bool:
         razer_sink, razer_source = find_razer_pipewire_nodes()
         if not razer_source:
@@ -871,6 +937,9 @@ class VoiceFxController:
             self._saved_default_source = cur_def
         elif not self._saved_default_source:
             self._saved_default_source = razer_source
+
+        if not self._create_virtual_mic_locked():
+            return False
 
         cmd = [
             sys.executable,
@@ -892,19 +961,21 @@ class VoiceFxController:
             )
         except Exception as e:
             logger.error("Failed to launch Voice FX worker subprocess: %s", e)
+            self._destroy_virtual_mic_locked()
             return False
 
         self._proc = proc
 
-        # Wait briefly for PipeWire to publish rzropenaud_voicefx_mic
+        # Wait briefly for worker READY handshake
         for _ in range(30):
             if proc.poll() is not None:
                 logger.error("Voice FX worker exited prematurely (rc=%s)", proc.returncode)
                 self._proc = None
+                self._destroy_virtual_mic_locked()
                 return False
             if find_pipewire_node_id(VOICEFX_SOURCE_NODE_NAME) is not None:
                 break
-            time.sleep(0.08)
+            time.sleep(0.05)
 
         self._route_default_source(VOICEFX_SOURCE_NODE_NAME, move_from=razer_source)
         logger.info("Voice FX worker started (pid=%d, preset=%s, monitor=%s)", proc.pid, self.preset, self.monitor_enabled)
@@ -913,8 +984,6 @@ class VoiceFxController:
     def _stop_worker_locked(self) -> None:
         proc = self._proc
         self._proc = None
-        if proc is None:
-            return
 
         # Restore default source BEFORE tearing down virtual mic so apps transition smoothly
         _, razer_source = find_razer_pipewire_nodes()
@@ -922,7 +991,7 @@ class VoiceFxController:
         if restore_target and restore_target != VOICEFX_SOURCE_NODE_NAME:
             self._route_default_source(restore_target, move_from=VOICEFX_SOURCE_NODE_NAME)
 
-        if proc.poll() is None:
+        if proc is not None and proc.poll() is None:
             try:
                 if proc.stdin:
                     proc.stdin.write(json.dumps({"cmd": "stop"}) + "\n")
@@ -939,6 +1008,8 @@ class VoiceFxController:
                         proc.wait(timeout=0.5)
                     except Exception:
                         pass
+
+        self._destroy_virtual_mic_locked()
         logger.info("Voice FX worker stopped cleanly.")
 
     @staticmethod

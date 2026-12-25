@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import math
 from pathlib import Path
+import socket
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -20,17 +21,23 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from rzropenaud_io.config import (
+    DEFAULT_PROFILE_NAME,
     clear_custom_serial,
+    delete_profile,
+    get_active_profile,
     get_bass_boost,
     get_custom_serial,
     get_dsp_bypass,
     get_eq_bands,
     get_notifications_enabled,
+    get_profiles,
     get_voice_clarity,
     get_voice_fx_enabled,
     get_voice_monitor_enabled,
     get_voice_preset,
     get_window_geometry,
+    save_profile,
+    set_active_profile,
     set_custom_serial,
     set_notifications_enabled,
     set_voice_fx_enabled,
@@ -163,14 +170,49 @@ headerbar windowtitle title {
     padding: 16px 20px;
 }
 
-.razer-profile-box {
+.razer-profile-box,
+.razer-profile-dropdown > button {
     background-color: #101010;
     border: 1px solid #333333;
     border-radius: 3px;
-    padding: 4px 12px;
-    color: #D8D8D8;
+    padding: 3px 10px;
+    color: #E2E2E2;
     font-size: 11px;
     font-weight: 700;
+    letter-spacing: 0.8px;
+    min-height: 28px;
+    box-shadow: none;
+}
+
+.razer-profile-dropdown > button:hover,
+.razer-profile-dropdown > button:focus {
+    border-color: #44D62C;
+    background-color: #161D15;
+    color: #FFFFFF;
+}
+
+.razer-profile-action-btn {
+    background-color: #101010;
+    border: 1px solid #2E2E2E;
+    border-radius: 3px;
+    color: #BBBBBB;
+    padding: 3px 7px;
+    min-height: 28px;
+    min-width: 28px;
+    box-shadow: none;
+    transition: all 140ms ease;
+}
+
+.razer-profile-action-btn:hover {
+    border-color: #44D62C;
+    color: #44D62C;
+    background-color: #161D15;
+}
+
+.razer-profile-feedback {
+    color: #44D62C;
+    font-size: 10px;
+    font-weight: 800;
     letter-spacing: 0.8px;
 }
 
@@ -533,6 +575,14 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
         self._updating_mode_ui: bool = False
         self._saved_hw_sidetone_before_voice: Optional[int] = None
 
+        # Profile manager state
+        self._host_prefix: str = socket.gethostname().split(".")[0].upper() or "WORKSTATION"
+        self.profiles: Dict[str, Dict[str, Any]] = get_profiles()
+        self.active_profile_name: str = get_active_profile()
+        self._profile_names: List[str] = []
+        self._updating_profile_ui: bool = False
+        self._profile_feedback_timer: Optional[int] = None
+
         # Sub-navigation tab buttons
         self.nav_buttons: Dict[str, Gtk.ToggleButton] = {}
 
@@ -674,16 +724,42 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
         hero_card.add_css_class("razer-hero-panel")
 
         # Top Profile & Status Strip inside Hero
-        hero_top_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hero_top_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         hero_top_strip.set_halign(Gtk.Align.FILL)
 
         prof_title = Gtk.Label(label="PROFILE")
         prof_title.add_css_class("razer-profile-label")
         hero_top_strip.append(prof_title)
 
-        prof_badge = Gtk.Label(label="WORKSTATION-PC // DEFAULT  ▾")
-        prof_badge.add_css_class("razer-profile-box")
-        hero_top_strip.append(prof_badge)
+        self.profile_dropdown = Gtk.DropDown()
+        self.profile_dropdown.add_css_class("razer-profile-dropdown")
+        self.profile_dropdown.set_tooltip_text("Switch active audio profile")
+        self.profile_dropdown.connect("notify::selected", self._on_profile_selected)
+        hero_top_strip.append(self.profile_dropdown)
+
+        self.profile_save_btn = Gtk.Button(icon_name="document-save-symbolic")
+        self.profile_save_btn.add_css_class("razer-profile-action-btn")
+        self.profile_save_btn.set_tooltip_text("Save current audio settings to active profile")
+        self.profile_save_btn.connect("clicked", self._on_profile_save_clicked)
+        hero_top_strip.append(self.profile_save_btn)
+
+        self.profile_add_btn = Gtk.Button(icon_name="list-add-symbolic")
+        self.profile_add_btn.add_css_class("razer-profile-action-btn")
+        self.profile_add_btn.set_tooltip_text("Create new profile from current settings")
+        self.profile_add_btn.connect("clicked", self._on_profile_add_clicked)
+        hero_top_strip.append(self.profile_add_btn)
+
+        self.profile_delete_btn = Gtk.Button(icon_name="user-trash-symbolic")
+        self.profile_delete_btn.add_css_class("razer-profile-action-btn")
+        self.profile_delete_btn.set_tooltip_text("Delete selected custom profile")
+        self.profile_delete_btn.connect("clicked", self._on_profile_delete_clicked)
+        hero_top_strip.append(self.profile_delete_btn)
+
+        self.profile_feedback_lbl = Gtk.Label(label="")
+        self.profile_feedback_lbl.add_css_class("razer-profile-feedback")
+        hero_top_strip.append(self.profile_feedback_lbl)
+
+        self._refresh_profile_dropdown()
 
         spacer = Gtk.Box()
         spacer.set_hexpand(True)
@@ -1163,6 +1239,255 @@ class RzrOpenAudWindow(Adw.ApplicationWindow):
             self._updating_eq_ui = False
 
         self._sync_voice_ui()
+
+    # -------------------------------------------------------------------------
+    # Profile Manager (Save, Switch, Create, Delete Persistent Profiles)
+    # -------------------------------------------------------------------------
+
+    def _refresh_profile_dropdown(self) -> None:
+        """Reload profile names from config and update the Hero dropdown."""
+        self._updating_profile_ui = True
+        try:
+            self.profiles = get_profiles()
+            self.active_profile_name = get_active_profile()
+
+            other_names = sorted(k for k in self.profiles.keys() if k != DEFAULT_PROFILE_NAME)
+            self._profile_names = [DEFAULT_PROFILE_NAME] + other_names
+            labels = [f"{self._host_prefix} // {name}" for name in self._profile_names]
+
+            self.profile_dropdown.set_model(Gtk.StringList.new(labels))
+            active_idx = (
+                self._profile_names.index(self.active_profile_name)
+                if self.active_profile_name in self._profile_names
+                else 0
+            )
+            self.profile_dropdown.set_selected(active_idx)
+            self.profile_delete_btn.set_sensitive(self.active_profile_name != DEFAULT_PROFILE_NAME)
+        finally:
+            self._updating_profile_ui = False
+
+    def _flash_profile_feedback(self, text: str) -> None:
+        """Briefly display a neon green confirmation tag next to the profile strip."""
+        self.profile_feedback_lbl.set_label(text)
+        if self._profile_feedback_timer:
+            GLib.source_remove(self._profile_feedback_timer)
+
+        def _clear() -> bool:
+            self._profile_feedback_timer = None
+            self.profile_feedback_lbl.set_label("")
+            return GLib.SOURCE_REMOVE
+
+        self._profile_feedback_timer = GLib.timeout_add(2200, _clear)
+
+    def _capture_current_profile_state(self) -> Dict[str, Any]:
+        """Snapshot all current GUI audio, EQ, mic, and Voice FX settings."""
+        hw_sidetone = (
+            self._saved_hw_sidetone_before_voice
+            if (self.voice_enabled and self.voice_monitor_enabled and self._saved_hw_sidetone_before_voice is not None)
+            else int(self.sidetone_scale.get_value())
+        )
+        return {
+            "eq_bands": [int(b) for b in self.current_eq_bands[:10]],
+            "bass_boost": int(self.bass_boost_scale.get_value()),
+            "voice_clarity": int(self.voice_clarity_scale.get_value()),
+            "dsp_bypass": not self._dsp_engine_enabled,
+            "sidetone": int(hw_sidetone),
+            "mic_volume": int(self.mic_vol_scale.get_value()),
+            "mic_boost": bool(self.mic_boost_switch.get_active()),
+            "voice_fx_enabled": bool(self.voice_enabled),
+            "voice_preset": str(self.current_voice_preset),
+            "voice_monitor_enabled": bool(self.voice_monitor_enabled),
+        }
+
+    def _apply_profile_state(self, state: Dict[str, Any]) -> None:
+        """Apply a saved profile snapshot across GUI widgets, DSP engine, and hardware."""
+        # 1. Equalizer 10-band curve & preset button sync
+        raw_bands = state.get("eq_bands", [0] * 10)
+        bands = [max(-12, min(12, int(round(float(x))))) for x in list(raw_bands)[:10]]
+        while len(bands) < 10:
+            bands.append(0)
+        self.current_eq_bands = bands
+        self.eq_drawing_area.queue_draw()
+
+        self._updating_eq_ui = True
+        try:
+            for p_idx, p_key in enumerate(self.preset_keys):
+                if list(EQ_PRESETS.get(p_key, [])) == bands:
+                    self.eq_combo_row.set_selected(p_idx)
+                    if p_key in self._eq_preset_buttons:
+                        self._eq_preset_buttons[p_key].set_active(True)
+                    if p_key == "esports":
+                        self.eq_mode_esport_btn.set_active(True)
+                    else:
+                        self._last_standard_eq_preset = p_key
+                        self.eq_mode_standard_btn.set_active(True)
+                    break
+        finally:
+            self._updating_eq_ui = False
+
+        # 2. Enhancements & Audio Mode (Stereo DAC bypass vs DSP Engine)
+        bb_val = max(0, min(100, int(state.get("bass_boost", 0))))
+        vc_val = max(0, min(100, int(state.get("voice_clarity", 0))))
+        bypass = bool(state.get("dsp_bypass", False))
+
+        self.bass_boost_scale.set_value(bb_val)
+        self.voice_clarity_scale.set_value(vc_val)
+
+        self._updating_mode_ui = True
+        try:
+            self._dsp_engine_enabled = not bypass
+            if self._dsp_engine_enabled:
+                self.mode_dsp_btn.set_active(True)
+                self.eq_visual_group.set_opacity(1.0)
+                self.enhancements_group.set_opacity(1.0)
+            else:
+                self.mode_stereo_btn.set_active(True)
+                self.eq_visual_group.set_opacity(0.60)
+                self.enhancements_group.set_opacity(0.60)
+        finally:
+            self._updating_mode_ui = False
+
+        # Push output DSP state immediately
+        self.dsp.apply_state(
+            bands=bands,
+            bass_boost=bb_val,
+            voice_clarity=vc_val,
+            bypass=bypass,
+        )
+
+        # 3. Hardware controls (Sidetone, Mic Volume, Mic Boost, EQ)
+        st_val = max(0, min(100, int(state.get("sidetone", 50))))
+        mv_val = max(0, min(100, int(state.get("mic_volume", 80))))
+        mb_val = bool(state.get("mic_boost", False))
+
+        self._saved_hw_sidetone_before_voice = st_val
+        self.sidetone_scale.set_value(st_val)
+        self.mic_vol_scale.set_value(mv_val)
+        self.mic_boost_switch.set_active(mb_val)
+
+        if self.device is not None:
+            try:
+                if not bypass:
+                    self.device.set_equalizer(",".join(str(b) for b in bands), use_direct=True)
+                    self.device.set_bass_boost(bb_val)
+                    self.device.set_voice_clarity(vc_val)
+                else:
+                    self.device.set_dsp_bypass(True)
+                self.device.set_mic_volume(mv_val)
+                self.device.set_mic_boost(mb_val, use_direct=True)
+                self.device.set_sidetone(st_val, enabled=(st_val > 0))
+            except Exception as e:
+                logger.debug("Profile hardware apply note: %s", e)
+
+        # 4. Voice FX & Voice FX Sidetone
+        v_enabled = bool(state.get("voice_fx_enabled", False))
+        v_preset = str(state.get("voice_preset", "off")).strip().lower()
+        v_monitor = bool(state.get("voice_monitor_enabled", False))
+        if v_preset not in VOICE_PRESETS:
+            v_preset = "off"
+        if v_preset == "off":
+            v_enabled = False
+
+        self.voice_enabled = v_enabled
+        self.current_voice_preset = v_preset
+        self.voice_monitor_enabled = v_monitor
+        set_voice_fx_enabled(v_enabled)
+        set_voice_preset(v_preset)
+        set_voice_monitor_enabled(v_monitor)
+
+        self._apply_voice_preset(v_preset if v_enabled else "off", enabled=v_enabled)
+        self.dsp.set_microphone_monitoring(v_enabled and v_monitor)
+        self._sync_voice_ui()
+
+    def _on_profile_selected(self, dropdown: Gtk.DropDown, _param: Any) -> None:
+        """Switch to the selected saved profile."""
+        if self._updating_profile_ui:
+            return
+        idx = dropdown.get_selected()
+        if 0 <= idx < len(self._profile_names):
+            name = self._profile_names[idx]
+            self.active_profile_name = set_active_profile(name)
+            self.profile_delete_btn.set_sensitive(self.active_profile_name != DEFAULT_PROFILE_NAME)
+            state = self.profiles.get(self.active_profile_name)
+            if state:
+                self._apply_profile_state(state)
+                self._flash_profile_feedback(f"✓ LOADED {self.active_profile_name}")
+
+    def _on_profile_save_clicked(self, _btn: Gtk.Button) -> None:
+        """Save current live settings into the currently selected profile."""
+        state = self._capture_current_profile_state()
+        saved_name = save_profile(self.active_profile_name, state)
+        self.profiles = get_profiles()
+        self.active_profile_name = saved_name
+        self._flash_profile_feedback(f"✓ SAVED {saved_name}")
+
+    def _on_profile_add_clicked(self, _btn: Gtk.Button) -> None:
+        """Open a dialog to create a new custom audio profile from current settings."""
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("e.g. GAMING, STREAMING, MUSIC")
+
+        body_text = (
+            "Enter a name for the new profile.\n"
+            "All current EQ, Bass Boost, Sidetone, Mic, and Voice FX settings will be saved."
+        )
+
+        if hasattr(Adw, "AlertDialog"):
+            dialog = Adw.AlertDialog.new("New Audio Profile", body_text)
+            dialog.set_extra_child(entry)
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("create", "Create Profile")
+            dialog.set_response_appearance("create", Adw.ResponseAppearance.SUGGESTED)
+            dialog.set_default_response("create")
+            dialog.set_close_response("cancel")
+
+            def _on_alert_resp(d: Any, result: Any) -> None:
+                try:
+                    resp = d.choose_finish(result)
+                except Exception:
+                    return
+                self._handle_new_profile_response(resp, entry.get_text())
+
+            dialog.choose(self, None, _on_alert_resp)
+        else:
+            dialog = Adw.MessageDialog(heading="New Audio Profile", body=body_text)
+            dialog.set_transient_for(self)
+            dialog.set_modal(True)
+            dialog.set_extra_child(entry)
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("create", "Create Profile")
+            dialog.set_response_appearance("create", Adw.ResponseAppearance.SUGGESTED)
+            dialog.set_default_response("create")
+            dialog.set_close_response("cancel")
+
+            def _on_msg_resp(_d: Any, resp: str) -> None:
+                self._handle_new_profile_response(resp, entry.get_text())
+
+            dialog.connect("response", _on_msg_resp)
+            dialog.present()
+
+    def _handle_new_profile_response(self, response: str, name_text: str) -> None:
+        """Persist a newly created profile and select it in the dropdown."""
+        if response != "create":
+            return
+        clean = name_text.strip()
+        if not clean:
+            return
+        state = self._capture_current_profile_state()
+        saved_name = save_profile(clean, state)
+        self._refresh_profile_dropdown()
+        self._flash_profile_feedback(f"✓ CREATED {saved_name}")
+
+    def _on_profile_delete_clicked(self, _btn: Gtk.Button) -> None:
+        """Delete the currently selected custom profile and switch back to DEFAULT."""
+        target = self.active_profile_name
+        if target == DEFAULT_PROFILE_NAME:
+            return
+        if delete_profile(target):
+            self._refresh_profile_dropdown()
+            default_state = self.profiles.get(DEFAULT_PROFILE_NAME)
+            if default_state:
+                self._apply_profile_state(default_state)
+            self._flash_profile_feedback(f"✓ DELETED {target}")
 
     # -------------------------------------------------------------------------
     # Sub-Navigation Bar Filtering

@@ -154,9 +154,44 @@ class TestConfigAndDeviceInfo(unittest.TestCase):
         from rzropenaud_io.device import is_blackshark_connected
         with patch("hid.enumerate", return_value=[]):
             self.assertFalse(is_blackshark_connected())
-
         with patch("hid.enumerate", return_value=[{"interface_number": 3}]):
             self.assertTrue(is_blackshark_connected())
+
+    def test_profile_persistence_crud(self):
+        # Default profile always exists
+        profiles = config_mod.get_profiles()
+        self.assertIn("DEFAULT", profiles)
+        self.assertEqual(config_mod.get_active_profile(), "DEFAULT")
+
+        # Save custom profile
+        saved = config_mod.save_profile(
+            "Gaming",
+            {
+                "eq_bands": [3, 4, 2, 0, 0, 1, 3, 4, 3, 2],
+                "bass_boost": 55,
+                "voice_clarity": 25,
+                "dsp_bypass": False,
+                "sidetone": 40,
+                "mic_volume": 85,
+                "mic_boost": True,
+                "voice_fx_enabled": True,
+                "voice_preset": "deep",
+                "voice_monitor_enabled": True,
+            },
+        )
+        self.assertEqual(saved, "GAMING")
+        self.assertEqual(config_mod.get_active_profile(), "GAMING")
+        loaded = config_mod.get_profiles()["GAMING"]
+        self.assertEqual(loaded["bass_boost"], 55)
+        self.assertEqual(loaded["voice_preset"], "deep")
+
+        # Cannot delete DEFAULT
+        self.assertFalse(config_mod.delete_profile("DEFAULT"))
+
+        # Delete custom profile reverts active to DEFAULT
+        self.assertTrue(config_mod.delete_profile("GAMING"))
+        self.assertNotIn("GAMING", config_mod.get_profiles())
+        self.assertEqual(config_mod.get_active_profile(), "DEFAULT")
 
 
 if __name__ == "__main__":

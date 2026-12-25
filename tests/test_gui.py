@@ -103,6 +103,10 @@ class TestRzrOpenAudGUI(unittest.TestCase):
 
         # Verify Futuristic openSyn Hero & 10-Band EQ Graph components
         self.assertEqual(win.opensyn_lbl.get_label(), "openSyn")
+        self.assertIsNotNone(win.profile_dropdown)
+        self.assertIsNotNone(win.profile_save_btn)
+        self.assertIsNotNone(win.profile_add_btn)
+        self.assertIsNotNone(win.profile_delete_btn)
         self.assertIsNotNone(win.subnav_bar)
         self.assertEqual(len(win.nav_buttons), 6)
         self.assertIsNotNone(win.hero_group)
@@ -233,6 +237,29 @@ class TestRzrOpenAudGUI(unittest.TestCase):
         self.assertFalse(win.voice_group.get_visible())
         win.nav_buttons["all"].set_active(True)
         self.assertTrue(win.voice_group.get_visible())
+
+        # 11. Interactive Profile Manager: Create, Save, Switch, and Delete
+        win.bass_boost_scale.set_value(65.0)
+        win.eq_combo_row.set_selected(win.preset_keys.index("game"))
+        win._handle_new_profile_response("create", "Gaming")
+        self.assertEqual(win.active_profile_name, "GAMING")
+        self.assertTrue(win.profile_delete_btn.get_sensitive())
+
+        # Switch back to DEFAULT (bass boost 0)
+        win.profile_dropdown.set_selected(win._profile_names.index("DEFAULT"))
+        self.assertEqual(win.active_profile_name, "DEFAULT")
+        self.assertEqual(win.bass_boost_scale.get_value(), 0.0)
+        self.assertFalse(win.profile_delete_btn.get_sensitive())
+
+        # Switch back to GAMING (bass boost 65 restored!)
+        win.profile_dropdown.set_selected(win._profile_names.index("GAMING"))
+        self.assertEqual(win.active_profile_name, "GAMING")
+        self.assertEqual(win.bass_boost_scale.get_value(), 65.0)
+
+        # Delete GAMING -> returns to DEFAULT
+        win._on_profile_delete_clicked(win.profile_delete_btn)
+        self.assertEqual(win.active_profile_name, "DEFAULT")
+        self.assertNotIn("GAMING", win._profile_names)
 
         win.destroy()
 

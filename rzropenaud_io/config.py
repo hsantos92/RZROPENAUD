@@ -280,3 +280,108 @@ def set_dsp_bypass(bypass: bool) -> None:
     save_config(cfg)
 
 
+DEFAULT_PROFILE_NAME = "DEFAULT"
+
+
+def _default_profile_snapshot() -> Dict[str, Any]:
+    """Build the clean baseline DEFAULT audio profile."""
+    return {
+        "eq_bands": [0] * 10,
+        "bass_boost": 0,
+        "voice_clarity": 0,
+        "dsp_bypass": False,
+        "sidetone": 50,
+        "mic_volume": 80,
+        "mic_boost": False,
+        "voice_fx_enabled": False,
+        "voice_preset": "off",
+        "voice_monitor_enabled": False,
+    }
+
+
+def _normalize_profile_name(name: str) -> str:
+    clean = " ".join(str(name).strip().split()).upper()
+    return clean[:32] if clean else DEFAULT_PROFILE_NAME
+
+
+def get_profiles() -> Dict[str, Dict[str, Any]]:
+    """Return all saved audio profiles, always guaranteeing the DEFAULT profile exists."""
+    cfg = load_config()
+    raw = cfg.get("profiles")
+    profiles: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, dict):
+                profiles[_normalize_profile_name(k)] = dict(v)
+    if DEFAULT_PROFILE_NAME not in profiles:
+        profiles[DEFAULT_PROFILE_NAME] = _default_profile_snapshot()
+    return profiles
+
+
+def get_active_profile() -> str:
+    """Return the name of the currently active profile."""
+    cfg = load_config()
+    profiles = get_profiles()
+    active = _normalize_profile_name(str(cfg.get("active_profile", DEFAULT_PROFILE_NAME)))
+    return active if active in profiles else DEFAULT_PROFILE_NAME
+
+
+def set_active_profile(name: str) -> str:
+    """Set the active profile name in configuration."""
+    profiles = get_profiles()
+    norm = _normalize_profile_name(name)
+    if norm not in profiles:
+        norm = DEFAULT_PROFILE_NAME
+    cfg = load_config()
+    cfg["profiles"] = profiles
+    cfg["active_profile"] = norm
+    save_config(cfg)
+    return norm
+
+
+def save_profile(name: str, state: Dict[str, Any]) -> str:
+    """Create or overwrite a named audio profile and mark it active."""
+    norm = _normalize_profile_name(name)
+    cfg = load_config()
+    profiles = get_profiles()
+    bands = state.get("eq_bands", [0] * 10)
+    normalized_bands = [max(-12, min(12, int(round(float(x))))) for x in list(bands)[:10]]
+    while len(normalized_bands) < 10:
+        normalized_bands.append(0)
+
+    profiles[norm] = {
+        "eq_bands": normalized_bands,
+        "bass_boost": max(0, min(100, int(state.get("bass_boost", 0)))),
+        "voice_clarity": max(0, min(100, int(state.get("voice_clarity", 0)))),
+        "dsp_bypass": bool(state.get("dsp_bypass", False)),
+        "sidetone": max(0, min(100, int(state.get("sidetone", 50)))),
+        "mic_volume": max(0, min(100, int(state.get("mic_volume", 80)))),
+        "mic_boost": bool(state.get("mic_boost", False)),
+        "voice_fx_enabled": bool(state.get("voice_fx_enabled", False)),
+        "voice_preset": str(state.get("voice_preset", "off")).strip().lower(),
+        "voice_monitor_enabled": bool(state.get("voice_monitor_enabled", False)),
+    }
+    cfg["profiles"] = profiles
+    cfg["active_profile"] = norm
+    save_config(cfg)
+    return norm
+
+
+def delete_profile(name: str) -> bool:
+    """Delete a custom profile (DEFAULT cannot be deleted)."""
+    norm = _normalize_profile_name(name)
+    if norm == DEFAULT_PROFILE_NAME:
+        return False
+    cfg = load_config()
+    profiles = get_profiles()
+    if norm not in profiles:
+        return False
+    del profiles[norm]
+    cfg["profiles"] = profiles
+    if _normalize_profile_name(str(cfg.get("active_profile", DEFAULT_PROFILE_NAME))) == norm:
+        cfg["active_profile"] = DEFAULT_PROFILE_NAME
+    save_config(cfg)
+    return True
+
+
+

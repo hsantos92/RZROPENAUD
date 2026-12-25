@@ -119,6 +119,9 @@ class TestStandaloneDsp(unittest.TestCase):
             profile = VOICE_FX_DSP_PROFILES[key]
             self.assertEqual(len(profile["eq_bands"]), 10)
             self.assertIn("semitones", profile)
+            if key != "off":
+                self.assertGreater(profile["gate_ratio"], 1.0)
+                self.assertLess(profile["comp_ratio"], 1.0)
 
     def test_systemd_unit_generation(self):
         unit = build_systemd_service_unit(python_executable="/usr/bin/python3")
