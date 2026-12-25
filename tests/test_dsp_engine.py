@@ -15,6 +15,7 @@ from rzropenaud_io.dsp_daemon import (
     EQ_FREQUENCIES,
     OUTPUT_FILTER_NODE_NAME,
     VOICE_FX_DSP_PROFILES,
+    RubberBandLiveShifter,
     RzrDspDaemon,
     apply_bitcrush_inplace,
     build_output_filter_chain_config,
@@ -115,12 +116,23 @@ class TestStandaloneDsp(unittest.TestCase):
         self.assertLessEqual(float(np.max(np.abs(crushed))), 1.0)
         self.assertFalse(np.allclose(crushed, sine))
 
+        # RubberBandLiveShifter (1:1 synchronous pitch + independent formant shifting)
+        shifter = RubberBandLiveShifter(sample_rate=48000)
+        if shifter.available:
+            shifter.set_params(semitones_to_pitch_factor(4.6), 1.16)
+            block = np.sin(np.linspace(0, 12, shifter.block_size, dtype=np.float32)).astype(np.float32) * 0.5
+            out = shifter.process_inplace(block)
+            self.assertEqual(out.shape, block.shape)
+            self.assertLessEqual(float(np.max(np.abs(out))), 1.1)
+            shifter.close()
+
     def test_voice_fx_profiles_cover_all_presets(self):
         for key in VOICE_PRESETS:
             self.assertIn(key, VOICE_FX_DSP_PROFILES)
             profile = VOICE_FX_DSP_PROFILES[key]
             self.assertEqual(len(profile["eq_bands"]), 10)
             self.assertIn("semitones", profile)
+            self.assertIn("formant_scale", profile)
             if key != "off":
                 self.assertGreater(profile["gate_ratio"], 1.0)
                 self.assertLess(profile["comp_ratio"], 1.0)

@@ -22,6 +22,7 @@ background service (rzropenaud-dsp):
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import json
 import logging
@@ -104,12 +105,14 @@ def semitones_to_pitch_factor(semitones: float) -> float:
 
 
 # DSP parameter profiles for each voice changer preset
+# Uses Rubber Band Live Shifter (independent pitch + vocal-tract formant scaling)
 # Note: In GStreamer audiodynamic:
 #   - mode=expander (noise gate): ratio > 1.0 attenuates quiet signals below threshold
-#   - mode=compressor: ratio < 1.0 compresses loud signals above threshold (e.g. 0.33 ~= 3:1)
+#   - mode=compressor: ratio < 1.0 compresses loud signals above threshold (e.g. 0.45 ~= 2.2:1)
 VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
     "off": {
         "semitones": 0.0,
+        "formant_scale": 1.0,
         "tempo": 1.0,
         "gate_db": -60.0,
         "gate_ratio": 1.0,
@@ -127,112 +130,118 @@ VOICE_FX_DSP_PROFILES: Dict[str, Dict[str, Any]] = {
         "makeup_db": 0.0,
     },
     "deep": {
-        "semitones": -3.8,
+        "semitones": -3.6,
+        "formant_scale": 0.88,
         "tempo": 1.0,
-        "gate_db": -42.0,
-        "gate_ratio": 2.8,
+        "gate_db": -48.0,
+        "gate_ratio": 1.8,
         "highpass_hz": 55.0,
         "lowpass_hz": 16000.0,
         "crush_bits": 0,
         "crush_downsample": 1,
         "crush_mix": 0.0,
-        "eq_bands": [0.0, 2.5, 4.5, 2.0, -1.0, 0.0, 1.0, 0.0, -2.0, -4.0],
+        "eq_bands": [0.0, 2.0, 3.5, 1.5, -0.5, 0.0, 1.0, 0.5, -1.0, -2.0],
         "reverb_level": 0.0,
         "reverb_room": 0.2,
         "reverb_damp": 0.5,
         "comp_db": -16.0,
-        "comp_ratio": 0.32,
-        "makeup_db": 2.5,
+        "comp_ratio": 0.42,
+        "makeup_db": 2.0,
     },
     "female": {
-        "semitones": 3.8,
+        "semitones": 4.6,
+        "formant_scale": 1.16,
         "tempo": 1.0,
-        "gate_db": -42.0,
-        "gate_ratio": 2.8,
-        "highpass_hz": 110.0,
+        "gate_db": -50.0,
+        "gate_ratio": 1.6,
+        "highpass_hz": 120.0,
         "lowpass_hz": 18000.0,
         "crush_bits": 0,
         "crush_downsample": 1,
         "crush_mix": 0.0,
-        "eq_bands": [-6.0, -5.0, -3.5, 0.0, 1.0, 2.0, 3.0, 2.5, 1.5, 0.0],
+        "eq_bands": [-5.0, -4.0, -2.5, -1.0, 0.5, 1.0, 2.0, 2.0, 2.5, 1.5],
         "reverb_level": 0.0,
         "reverb_room": 0.2,
         "reverb_damp": 0.5,
         "comp_db": -18.0,
-        "comp_ratio": 0.35,
-        "makeup_db": 2.0,
+        "comp_ratio": 0.45,
+        "makeup_db": 1.8,
     },
     "child": {
         "semitones": 6.8,
+        "formant_scale": 1.26,
         "tempo": 1.0,
-        "gate_db": -40.0,
-        "gate_ratio": 2.8,
+        "gate_db": -48.0,
+        "gate_ratio": 1.8,
         "highpass_hz": 140.0,
         "lowpass_hz": 18000.0,
         "crush_bits": 0,
         "crush_downsample": 1,
         "crush_mix": 0.0,
-        "eq_bands": [-10.0, -8.0, -6.0, -2.0, 1.0, 2.0, 3.5, 3.0, 2.0, 0.0],
+        "eq_bands": [-8.0, -6.0, -4.0, -1.5, 0.5, 1.5, 2.5, 2.5, 2.0, 0.5],
         "reverb_level": 0.0,
         "reverb_room": 0.2,
         "reverb_damp": 0.5,
         "comp_db": -17.0,
-        "comp_ratio": 0.35,
-        "makeup_db": 2.0,
+        "comp_ratio": 0.45,
+        "makeup_db": 1.8,
     },
     "robotic": {
         "semitones": -1.5,
+        "formant_scale": 0.94,
         "tempo": 1.0,
-        "gate_db": -40.0,
-        "gate_ratio": 3.0,
+        "gate_db": -46.0,
+        "gate_ratio": 2.0,
         "highpass_hz": 120.0,
         "lowpass_hz": 12000.0,
         "crush_bits": 6,
-        "crush_downsample": 5,
-        "crush_mix": 0.65,
+        "crush_downsample": 4,
+        "crush_mix": 0.58,
         "eq_bands": [-4.0, 0.0, 3.0, -3.0, 4.0, -2.0, 4.0, -3.0, 3.0, -4.0],
         "reverb_level": 0.08,
         "reverb_room": 0.25,
         "reverb_damp": 0.7,
         "comp_db": -16.0,
-        "comp_ratio": 0.28,
-        "makeup_db": 2.5,
+        "comp_ratio": 0.35,
+        "makeup_db": 2.0,
     },
     "monster": {
-        "semitones": -7.5,
+        "semitones": -7.2,
+        "formant_scale": 0.74,
         "tempo": 1.0,
-        "gate_db": -40.0,
-        "gate_ratio": 3.0,
+        "gate_db": -46.0,
+        "gate_ratio": 2.0,
         "highpass_hz": 35.0,
         "lowpass_hz": 10000.0,
         "crush_bits": 0,
         "crush_downsample": 1,
         "crush_mix": 0.0,
         "eq_bands": [4.0, 6.0, 4.0, 2.0, -1.0, 0.0, -2.0, -4.0, -6.0, -8.0],
-        "reverb_level": 0.30,
+        "reverb_level": 0.28,
         "reverb_room": 0.78,
         "reverb_damp": 0.55,
         "comp_db": -14.0,
-        "comp_ratio": 0.28,
-        "makeup_db": 3.5,
+        "comp_ratio": 0.35,
+        "makeup_db": 3.0,
     },
     "radio": {
         "semitones": 0.0,
+        "formant_scale": 1.0,
         "tempo": 1.0,
-        "gate_db": -40.0,
-        "gate_ratio": 3.0,
+        "gate_db": -46.0,
+        "gate_ratio": 2.0,
         "highpass_hz": 450.0,
         "lowpass_hz": 3400.0,
         "crush_bits": 9,
         "crush_downsample": 3,
-        "crush_mix": 0.35,
+        "crush_mix": 0.30,
         "eq_bands": [-12.0, -12.0, -10.0, -4.0, 2.0, 4.5, 5.0, -2.0, -10.0, -12.0],
         "reverb_level": 0.0,
         "reverb_room": 0.15,
         "reverb_damp": 0.8,
         "comp_db": -20.0,
-        "comp_ratio": 0.20,
-        "makeup_db": 4.5,
+        "comp_ratio": 0.25,
+        "makeup_db": 4.0,
     },
 }
 
@@ -712,50 +721,201 @@ class OutputDspController:
             return False
 
 
+class RubberBandLiveShifter:
+    """Low-latency 1:1 synchronous pitch + independent formant shifter using librubberband.
+
+    Uses Rubber Band's `RubberBandLiveShifter` C API (`WindowShort | FormantPreserved`)
+    for studio-grade vocal formant shifting (natural female/child/deep/monster voices)
+    with fixed 512-sample (10.67 ms) frames, zero burst drops, and soft peak limiting.
+    """
+
+    OPTION_WINDOW_SHORT = 0x00000000
+    OPTION_FORMANT_PRESERVED = 0x01000000
+
+    def __init__(self, sample_rate: int = 48000) -> None:
+        self.sample_rate = sample_rate
+        self._lib: Any = None
+        self._state: Any = None
+        self.block_size: int = 512
+        self._pitch_scale: float = 1.0
+        self._formant_scale: float = 1.0
+        self._in_fifo: Any = None
+        self._out_fifo: Any = None
+        self._out_block: Any = None
+        self._lock = threading.Lock()
+        self._load()
+
+    def _load(self) -> None:
+        lib = None
+        for soname in ("librubberband.so.3", "librubberband.so.2", "librubberband.so"):
+            try:
+                lib = ctypes.CDLL(soname)
+                break
+            except OSError:
+                continue
+        if lib is None or not hasattr(lib, "rubberband_live_new"):
+            return
+
+        lib.rubberband_live_new.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_int]
+        lib.rubberband_live_new.restype = ctypes.c_void_p
+        lib.rubberband_live_delete.argtypes = [ctypes.c_void_p]
+        lib.rubberband_live_reset.argtypes = [ctypes.c_void_p]
+        lib.rubberband_live_set_pitch_scale.argtypes = [ctypes.c_void_p, ctypes.c_double]
+        lib.rubberband_live_set_formant_scale.argtypes = [ctypes.c_void_p, ctypes.c_double]
+        lib.rubberband_live_get_block_size.argtypes = [ctypes.c_void_p]
+        lib.rubberband_live_get_block_size.restype = ctypes.c_uint
+        lib.rubberband_live_shift.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
+        ]
+
+        opts = self.OPTION_WINDOW_SHORT | self.OPTION_FORMANT_PRESERVED
+        state = lib.rubberband_live_new(self.sample_rate, 1, opts)
+        if not state:
+            return
+
+        import numpy as np
+
+        self._lib = lib
+        self._state = state
+        self.block_size = int(lib.rubberband_live_get_block_size(state))
+        self._in_fifo = np.zeros(0, dtype=np.float32)
+        self._out_fifo = np.zeros(0, dtype=np.float32)
+        self._out_block = np.zeros(self.block_size, dtype=np.float32)
+
+    @property
+    def available(self) -> bool:
+        return self._state is not None
+
+    def set_params(self, pitch_scale: float, formant_scale: float) -> None:
+        with self._lock:
+            self._pitch_scale = max(0.25, min(4.0, float(pitch_scale)))
+            self._formant_scale = max(0.5, min(2.0, float(formant_scale)))
+            if self._state is not None:
+                self._lib.rubberband_live_set_pitch_scale(self._state, self._pitch_scale)
+                self._lib.rubberband_live_set_formant_scale(self._state, self._formant_scale)
+
+    def process_inplace(self, samples: Any) -> Any:
+        """Process a float32 1D numpy buffer 1:1 without dropping samples or clipping."""
+        import numpy as np
+
+        with self._lock:
+            if self._state is None:
+                return samples
+            if abs(self._pitch_scale - 1.0) < 1e-3 and abs(self._formant_scale - 1.0) < 1e-3:
+                return samples
+
+            bs = self.block_size
+            n = int(samples.size)
+
+            # Fast zero-concatenation path when audiobuffersplit provides exact block_size frames
+            if n == bs and self._in_fifo.size == 0 and self._out_fifo.size == 0:
+                in_arr = np.ascontiguousarray(samples, dtype=np.float32)
+                in_ptr = (ctypes.POINTER(ctypes.c_float) * 1)(in_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+                out_ptr = (ctypes.POINTER(ctypes.c_float) * 1)(self._out_block.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+                self._lib.rubberband_live_shift(self._state, in_ptr, out_ptr)
+                return np.tanh(self._out_block * 0.92) / 0.92
+
+            # Arbitrary block-size FIFO path
+            self._in_fifo = np.concatenate((self._in_fifo, samples.astype(np.float32, copy=False)))
+            while self._in_fifo.size >= bs:
+                chunk = np.ascontiguousarray(self._in_fifo[:bs], dtype=np.float32)
+                self._in_fifo = self._in_fifo[bs:]
+                in_ptr = (ctypes.POINTER(ctypes.c_float) * 1)(chunk.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+                out_ptr = (ctypes.POINTER(ctypes.c_float) * 1)(self._out_block.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+                self._lib.rubberband_live_shift(self._state, in_ptr, out_ptr)
+                limited = (np.tanh(self._out_block * 0.92) / 0.92).astype(np.float32, copy=False)
+                self._out_fifo = np.concatenate((self._out_fifo, limited))
+
+            if self._out_fifo.size >= n:
+                res = self._out_fifo[:n].copy()
+                self._out_fifo = self._out_fifo[n:]
+                return res
+
+            # Initial startup fill (<10ms)
+            res = np.zeros(n, dtype=np.float32)
+            if self._out_fifo.size > 0:
+                res[-self._out_fifo.size :] = self._out_fifo
+                self._out_fifo = np.zeros(0, dtype=np.float32)
+            return res
+
+    def close(self) -> None:
+        with self._lock:
+            if self._state is not None and self._lib is not None:
+                try:
+                    self._lib.rubberband_live_delete(self._state)
+                except Exception:
+                    pass
+                self._state = None
+
+
 class VoiceFxWorker:
-    """In-process GStreamer Voice FX pipeline runner (executes inside worker subprocess)."""
+    """In-process GStreamer + Rubber Band Live Voice FX runner (executes inside worker subprocess).
+
+    Uses a clean 2-stage appsink -> RubberBandLiveShifter/Bitcrusher -> appsrc bridge
+    with fixed 512-sample (10.67 ms) frames and non-leaky queues:
+      - Zero read-only buffer warnings
+      - Zero dropped syllables ("missing voice packages") when speaking fast
+      - Independent pitch + vocal-tract formant shifting (natural Female/Child/Deep/Monster voices)
+      - Smooth low-latency Voice FX Sidetone monitoring without crackle
+    """
 
     def __init__(self, razer_source: str, razer_sink: Optional[str], preset: str, monitor: bool) -> None:
         self.razer_source = razer_source
         self.razer_sink = razer_sink
         self.preset = preset
         self.monitor_enabled = monitor
-        self._pipeline: Any = None
+        self._p_in: Any = None
+        self._p_out: Any = None
+        self._out_src: Any = None
         self._elements: Dict[str, Any] = {}
         self._crush_params: Dict[str, Any] = {"bits": 0, "downsample": 1, "mix": 0.0}
+        self._rb_shifter: RubberBandLiveShifter = RubberBandLiveShifter(sample_rate=48000)
         self._Gst: Any = None
 
-    def _on_bitcrush_buffer(self, _pad: Any, info: Any) -> Any:
+    def _on_new_sample(self, sink: Any) -> Any:
+        """Pull each fixed 512-sample frame, apply Rubber Band + Bitcrusher, push to output pipeline."""
         Gst = self._Gst
-        params = self._crush_params
-        if params["mix"] <= 0.0 or params["bits"] <= 0:
-            return Gst.PadProbeReturn.OK
+        sample = sink.emit("pull-sample")
+        if sample is None:
+            return Gst.FlowReturn.OK
 
-        buf = info.get_buffer()
-        if buf is None:
-            return Gst.PadProbeReturn.OK
+        buf = sample.get_buffer()
+        if buf is None or self._out_src is None:
+            return Gst.FlowReturn.OK
 
-        ok, map_info = buf.map(Gst.MapFlags.READ | Gst.MapFlags.WRITE)
+        ok, map_info = buf.map(Gst.MapFlags.READ)
         if not ok:
-            return Gst.PadProbeReturn.OK
+            return Gst.FlowReturn.OK
+
         try:
             import numpy as np
 
-            samples = np.frombuffer(map_info.data, dtype=np.float32)
-            if samples.size > 0:
-                crushed = apply_bitcrush_inplace(
-                    samples,
-                    bits=params["bits"],
-                    downsample=params["downsample"],
-                    mix=params["mix"],
-                )
-                np.copyto(samples, crushed)
+            arr = np.frombuffer(map_info.data, dtype=np.float32)
+            out = arr
+            if arr.size > 0:
+                if self._rb_shifter.available:
+                    out = self._rb_shifter.process_inplace(out)
+                params = self._crush_params
+                if params["mix"] > 0.0 and params["bits"] > 0:
+                    out = apply_bitcrush_inplace(
+                        out,
+                        bits=params["bits"],
+                        downsample=params["downsample"],
+                        mix=params["mix"],
+                    )
+            raw_bytes = np.ascontiguousarray(out, dtype=np.float32).tobytes()
+            new_buf = Gst.Buffer.new_wrapped(raw_bytes)
+            new_buf.pts = buf.pts
+            new_buf.duration = buf.duration
+            self._out_src.emit("push-buffer", new_buf)
         except Exception:
             pass
         finally:
             buf.unmap(map_info)
 
-        return Gst.PadProbeReturn.OK
+        return Gst.FlowReturn.OK
 
     def apply_preset(self, preset_key: str) -> None:
         profile = VOICE_FX_DSP_PROFILES.get(preset_key, VOICE_FX_DSP_PROFILES["off"])
@@ -769,12 +929,18 @@ class VoiceFxWorker:
             gate.set_property("mode", 1)  # expander (noise gate)
             gate.set_property("characteristics", 1)  # soft-knee
             gate.set_property("threshold", min(1.0, max(0.0001, db_to_linear(profile["gate_db"]))))
-            gate.set_property("ratio", float(profile.get("gate_ratio", 2.8 if preset_key != "off" else 1.0)))
+            gate.set_property("ratio", float(profile.get("gate_ratio", 1.8 if preset_key != "off" else 1.0)))
 
-        pitch = els.get("pitch")
-        if pitch is not None:
-            pitch.set_property("pitch", semitones_to_pitch_factor(profile["semitones"]))
-            pitch.set_property("tempo", float(profile["tempo"]))
+        pitch_factor = semitones_to_pitch_factor(profile["semitones"])
+        formant_scale = float(profile.get("formant_scale", 1.0))
+
+        if self._rb_shifter.available:
+            self._rb_shifter.set_params(pitch_factor, formant_scale)
+        else:
+            pitch = els.get("pitch")
+            if pitch is not None:
+                pitch.set_property("pitch", pitch_factor)
+                pitch.set_property("tempo", float(profile["tempo"]))
 
         hpf = els.get("hpf")
         if hpf is not None:
@@ -828,17 +994,24 @@ class VoiceFxWorker:
         Gst.init(None)
         self._Gst = Gst
 
-        pipeline = Gst.Pipeline.new("rzropenaud-voicefx")
+        caps = Gst.Caps.from_string("audio/x-raw,format=F32LE,rate=48000,channels=1,layout=interleaved")
 
+        # Stage 1: Capture Razer mic -> fixed 512-sample frames -> gentle noise gate -> appsink
+        p_in = Gst.Pipeline.new("rzropenaud-voicefx-in")
         src = Gst.ElementFactory.make("pulsesrc", "src")
         conv_in = Gst.ElementFactory.make("audioconvert", "conv_in")
         resamp_in = Gst.ElementFactory.make("audioresample", "resamp_in")
         caps_in = Gst.ElementFactory.make("capsfilter", "caps_in")
+        splitter = Gst.ElementFactory.make("audiobuffersplit", "splitter")
         gate = Gst.ElementFactory.make("audiodynamic", "gate")
-        pitch = Gst.ElementFactory.make("pitch", "pitch")
+        in_sink = Gst.ElementFactory.make("appsink", "in_sink")
+
+        # Stage 2: appsrc -> optional fallback pitch -> filters/EQ/reverb/comp -> tee -> Virtual Mic + Sidetone
+        p_out = Gst.Pipeline.new("rzropenaud-voicefx-out")
+        out_src = Gst.ElementFactory.make("appsrc", "out_src")
+        pitch = None if self._rb_shifter.available else Gst.ElementFactory.make("pitch", "pitch")
         hpf = Gst.ElementFactory.make("audiocheblimit", "hpf")
         lpf = Gst.ElementFactory.make("audiocheblimit", "lpf")
-        crusher = Gst.ElementFactory.make("identity", "crusher")
         eq = Gst.ElementFactory.make("equalizer-10bands", "eq")
         reverb = Gst.ElementFactory.make("freeverb", "reverb")
         comp = Gst.ElementFactory.make("audiodynamic", "comp")
@@ -854,71 +1027,86 @@ class VoiceFxWorker:
         conv_mon = Gst.ElementFactory.make("audioconvert", "conv_mon")
         sink_mon = Gst.ElementFactory.make("pulsesink", "sink_mon")
 
-        required = [
-            src, conv_in, resamp_in, caps_in, gate, pitch, hpf, lpf,
-            crusher, eq, reverb, comp, makeup, tee,
-            q_mic, conv_mic, sink_mic, q_mon, mon_vol, conv_mon, sink_mon,
-        ]
-        if any(el is None for el in required):
+        in_chain: List[Any] = [src, conv_in, resamp_in, caps_in]
+        if splitter is not None:
+            splitter.set_property(
+                "output-buffer-duration",
+                Gst.Fraction(self._rb_shifter.block_size, 48000),
+            )
+            in_chain.append(splitter)
+        in_chain.extend([gate, in_sink])
+
+        out_chain: List[Any] = [out_src]
+        if pitch is not None:
+            out_chain.append(pitch)
+        out_chain.extend([hpf, lpf, eq, reverb, comp, makeup, tee])
+
+        if any(el is None for el in in_chain + out_chain + [q_mic, conv_mic, sink_mic, q_mon, mon_vol, conv_mon, sink_mon]):
             return False
 
-        # Capture from Razer hardware mic via PipeWire's PulseAudio bridge (low-latency, deadlock-free)
+        # Configure capture (steady 10.67ms cadence, smooth 42.7ms buffer headroom)
         src.set_property("device", self.razer_source)
         src.set_property("client-name", "rzropenaud-dsp")
-        src.set_property("buffer-time", 20000)
-        src.set_property("latency-time", 10000)
+        src.set_property("buffer-time", 42666)
+        src.set_property("latency-time", 10666)
         src.set_property("do-timestamp", True)
+        caps_in.set_property("caps", caps)
 
-        caps_in.set_property(
-            "caps",
-            Gst.Caps.from_string("audio/x-raw,format=F32LE,rate=48000,channels=1"),
-        )
+        in_sink.set_property("emit-signals", True)
+        in_sink.set_property("sync", False)
+        in_sink.set_property("max-buffers", 8)
+        in_sink.set_property("drop", False)
+        in_sink.connect("new-sample", self._on_new_sample)
+
+        # Configure output injection
+        out_src.set_property("is-live", True)
+        out_src.set_property("format", Gst.Format.TIME)
+        out_src.set_property("caps", caps)
+        out_src.set_property("block", False)
+        self._out_src = out_src
 
         hpf.set_property("mode", 1)
         hpf.set_property("poles", 4)
         lpf.set_property("mode", 0)
         lpf.set_property("poles", 4)
 
-        crusher_pad = crusher.get_static_pad("src")
-        if crusher_pad is not None:
-            crusher_pad.add_probe(Gst.PadProbeType.BUFFER, self._on_bitcrush_buffer)
-
+        # Non-leaky smooth queues so fast speech NEVER drops syllables ("voice packages")
         for q in (q_mic, q_mon):
-            q.set_property("leaky", 2)
-            q.set_property("max-size-buffers", 4)
+            q.set_property("leaky", 0)
+            q.set_property("max-size-buffers", 0)
             q.set_property("max-size-bytes", 0)
-            q.set_property("max-size-time", 0)
+            q.set_property("max-size-time", 120_000_000)
 
-        # Branch 1: Feed processed voice audio into the virtual Audio/Source microphone
+        # Branch 1: Virtual Voice FX Microphone
         sink_mic.set_property("device", VOICEFX_SOURCE_NODE_NAME)
         sink_mic.set_property("client-name", "rzropenaud-dsp")
-        sink_mic.set_property("buffer-time", 20000)
-        sink_mic.set_property("latency-time", 10000)
+        sink_mic.set_property("buffer-time", 42666)
+        sink_mic.set_property("latency-time", 10666)
         sink_mic.set_property("sync", False)
         sink_mic.set_property("async", False)
 
-        # Branch 2: Low-latency Voice FX Sidetone monitor directly into Razer headset
+        # Branch 2: Voice FX Sidetone Monitor -> Razer Headset
         mon_vol.set_property("mute", not self.monitor_enabled)
         mon_vol.set_property("volume", 1.0)
         if self.razer_sink:
             sink_mon.set_property("device", self.razer_sink)
         sink_mon.set_property("client-name", "rzropenaud-dsp")
-        sink_mon.set_property("buffer-time", 20000)
-        sink_mon.set_property("latency-time", 10000)
+        sink_mon.set_property("buffer-time", 42666)
+        sink_mon.set_property("latency-time", 10666)
         sink_mon.set_property("sync", False)
         sink_mon.set_property("async", False)
 
-        for el in required:
-            pipeline.add(el)
-
-        chain = [
-            src, conv_in, resamp_in, caps_in, gate, pitch,
-            hpf, lpf, crusher, eq, reverb, comp, makeup, tee,
-        ]
-        for a, b in zip(chain, chain[1:]):
+        for el in in_chain:
+            p_in.add(el)
+        for a, b in zip(in_chain, in_chain[1:]):
             if not a.link(b):
                 return False
 
+        for el in out_chain + [q_mic, conv_mic, sink_mic, q_mon, mon_vol, conv_mon, sink_mon]:
+            p_out.add(el)
+        for a, b in zip(out_chain, out_chain[1:]):
+            if not a.link(b):
+                return False
         if not (tee.link(q_mic) and q_mic.link(conv_mic) and conv_mic.link(sink_mic)):
             return False
         if not (tee.link(q_mon) and q_mon.link(mon_vol) and mon_vol.link(conv_mon) and conv_mon.link(sink_mon)):
@@ -937,10 +1125,13 @@ class VoiceFxWorker:
         }
         self.apply_preset(self.preset)
 
-        ret = pipeline.set_state(Gst.State.PLAYING)
-        if ret == Gst.StateChangeReturn.FAILURE:
+        if p_out.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             return False
-        self._pipeline = pipeline
+        if p_in.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            p_out.set_state(Gst.State.NULL)
+            return False
+        self._p_in = p_in
+        self._p_out = p_out
         return True
 
     def run_stdin_loop(self) -> int:
@@ -962,11 +1153,13 @@ class VoiceFxWorker:
                     break
             except Exception:
                 continue
-        if self._pipeline is not None:
-            try:
-                self._pipeline.set_state(self._Gst.State.NULL)
-            except Exception:
-                pass
+        for pipe in (self._p_in, self._p_out):
+            if pipe is not None:
+                try:
+                    pipe.set_state(self._Gst.State.NULL)
+                except Exception:
+                    pass
+        self._rb_shifter.close()
         os._exit(0)
 
 
